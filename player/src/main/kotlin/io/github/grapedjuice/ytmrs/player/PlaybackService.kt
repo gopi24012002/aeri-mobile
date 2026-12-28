@@ -462,19 +462,11 @@ class PlaybackService : MediaLibraryService() {
             } catch (_: Exception) {
                 null
             }
-            val currentId = saved?.items?.getOrNull(saved.index)?.track?.id
-            val locallyReady = currentId != null && (
-                services.offline.playable(currentId) != null || run {
-                    services.songCache.ready()
-                    services.songCache.whole(currentId, services.resolver.wantNow(), services.online.value) != null
-                }
-                )
             main.post {
                 if (saved != null && player.mediaItemCount == 0) {
                     readyFor(player, saved)
-                    // Not prepared unless already local/cached: nothing hits the network until Play is pressed.
+                    // Not prepared: nothing loads until Play is pressed.
                     player.setMediaItems(saved.mediaItems(), saved.index, saved.positionMs)
-                    if (locallyReady) player.prepare()
                 }
                 restored.complete(Unit)
             }
