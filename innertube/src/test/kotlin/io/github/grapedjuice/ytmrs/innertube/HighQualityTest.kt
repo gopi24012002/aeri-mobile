@@ -56,16 +56,48 @@ class HighQualityTest {
     private fun premiumAnswer(premium: Boolean) =
         """{"topbar":{"desktopTopbarRenderer":{"logo":{"topbarLogoRenderer":{"iconImage":{"iconType":"${if (premium) "YOUTUBE_PREMIUM_LOGO" else "YOUTUBE_LOGO"}"}}}}}}"""
 
+    private val membershipsLink = """{"icon":{"iconType":"MONETIZATION_ON"},"navigationEndpoint":{"browseEndpoint":{"browseId":"SPmemberships"}}}"""
+    private val offerLink = """{"icon":{"iconType":"UNLIMITED"},"navigationEndpoint":{"browseEndpoint":{"browseId":"SPunlimited"}}}"""
+    private val settingsLink = """{"icon":{"iconType":"SETTINGS"},"navigationEndpoint":{"signalNavigationEndpoint":{}}}"""
+
+    /** YouTube Music's account menu with these links, [signedIn] with the account's header. */
+    private fun menuAnswer(vararg links: String, signedIn: Boolean = true): String {
+        val header = if (signedIn) """"header":{"activeAccountHeaderRenderer":{"accountName":{"runs":[{"text":"Me"}]}}},""" else ""
+        val items = links.joinToString(",") { """{"compactLinkRenderer":$it}""" }
+        return """{"actions":[{"openPopupAction":{"popup":{"multiPageMenuRenderer":{$header"sections":[{"multiPageMenuSectionRenderer":{"items":[$items]}}]}}}}]}"""
+    }
+
+    private fun Request.isMenu() = url.encodedPath == "/youtubei/v1/account/account_menu"
+
+    private fun FakeHttp.logoAsks() = requests.count { it.url.encodedPath == "/youtubei/v1/browse" }
+
+    private fun FakeHttp.menuAsks() = requests.count { it.isMenu() }
+
+    private val session = Session("SAPISID=abc123", visitorData = "VISITOR")
+
+    /** Both Premium checks: a null answer is a request that fails. */
+    private fun checks(logo: String?, menu: String?) = FakeHttp { req ->
+        when {
+            req.isPage() -> 200 to page
+            req.url.encodedPath == "/youtubei/v1/browse" -> logo?.let { 200 to it } ?: (404 to "")
+            req.isMenu() -> menu?.let { 200 to it } ?: (404 to "")
+            else -> 404 to ""
+        }
+    }
+
+    private fun premium(http: FakeHttp) = runBlocking { InnerTube(http.client).isPremium(session) }
+
     /** Premium's web player has 774; the other clients only the usual ones. */
-    private fun server(premium: Boolean, webFails: Boolean = false) = FakeHttp { req ->
+    private fun server(premium: Boolean, webFails: Boolean = false, webItags: IntArray = intArrayOf(774, 141, 251, 140)) = FakeHttp { req ->
         when {
             req.isPage() -> 200 to page
             req.url.toString() == PlayerScript.IFRAME_API -> 200 to fixture("iframe_api.js")
             req.url.encodedPath.endsWith("player_script.js") || req.url.encodedPath.endsWith("tv-player-ias.js") -> 200 to fixture("player_script.js")
             req.url.encodedPath == "/youtubei/v1/browse" -> 200 to premiumAnswer(premium)
+            req.isMenu() -> 200 to if (premium) menuAnswer(membershipsLink) else menuAnswer(offerLink)
             req.url.encodedPath == "/youtubei/v1/player" ->
                 if (req.header("User-Agent") == PlayerClient.WEB_UA) {
-                    if (webFails) 200 to """{"playabilityStatus":{"status":"UNPLAYABLE","reason":"no"}}""" else 200 to playerAnswer(774, 141, 251, 140)
+                    if (webFails) 200 to """{"playabilityStatus":{"status":"UNPLAYABLE","reason":"no"}}""" else 200 to playerAnswer(*webItags)
                 } else {
                     200 to playerAnswer(251, 140, 139)
                 }
@@ -219,10 +251,44 @@ class HighQualityTest {
         fail = false
         now = StreamResolver.PREMIUM_RETRY_MS - 1
         assertFalse(res.isPremium(session))
-        assertEquals(1, http.requests.size)
+        assertEquals(1, http.logoAsks())
+        assertEquals(1, http.menuAsks())
         now = StreamResolver.PREMIUM_RETRY_MS + 1
         assertTrue(res.isPremium(session))
-        assertEquals(2, http.requests.size)
+        assertEquals(2, http.logoAsks())
+        assertEquals(1, http.menuAsks())
+    }
+
+    @Test
+    fun aPremiumAnswerThatCantBeReadCountsAsAFailedCheck() = runBlocking {
+        var now = 0L
+        var broken = true
+        val http = FakeHttp { req -> 200 to if (req.isPage()) page else if (broken) "<html>not JSON</html>" else premiumAnswer(true) }
+        val api = InnerTube(http.client)
+        val session = Session("SAPISID=abc123", visitorData = "VISITOR")
+        val res = StreamResolver(api, clock = { now })
+        assertFalse(res.isPremium(session))
+        broken = false
+        now = StreamResolver.PREMIUM_RETRY_MS - 1
+        assertFalse(res.isPremium(session))
+        assertEquals(1, http.logoAsks())
+        assertEquals(1, http.menuAsks())
+        now = StreamResolver.PREMIUM_RETRY_MS + 1
+        assertTrue(res.isPremium(session))
+        assertEquals(2, http.logoAsks())
+        assertEquals(1, http.menuAsks())
+    }
+
+    @Test
+    fun aPremiumAnswerIsNotSharedByAccountsInTheSameSlot() = runBlocking {
+        var premium = true
+        val http = FakeHttp { req -> 200 to if (req.isPage()) page else if (req.isMenu()) menuAnswer(offerLink) else premiumAnswer(premium) }
+        val res = StreamResolver(InnerTube(http.client))
+        assertTrue(res.isPremium(Session("SAPISID=a", visitorData = "V", user = "a")))
+        premium = false
+        assertFalse(res.isPremium(Session("SAPISID=b", visitorData = "V", user = "b")))
+        assertEquals(2, http.logoAsks())
+        assertEquals(1, http.menuAsks())
     }
 
     @Test
@@ -248,6 +314,122 @@ class HighQualityTest {
         val req = http.requests.single()
         assertEquals("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false", req.url.toString())
         assertTrue(req.bodyText().contains("FEwhat_to_watch"))
+    }
+
+    @Test
+    fun musicPremiumAloneIsPremium() {
+        val http = checks(premiumAnswer(false), menuAnswer(membershipsLink, settingsLink))
+        assertTrue(premium(http))
+        val req = http.requests.single { it.isMenu() }
+        assertEquals("music.youtube.com", req.url.host)
+        assertTrue(req.header("Authorization")!!.startsWith("SAPISIDHASH"))
+        assertTrue(req.bodyText().contains("WEB_REMIX"))
+        assertTrue(req.bodyText().contains("\"hl\":\"en\""))
+    }
+
+    @Test
+    fun theMenuSaysNoToAFreeAccountACountryWithoutTheOfferAndASignedOutAnswer() {
+        val free = listOf(
+            menuAnswer(offerLink, settingsLink),
+            menuAnswer(offerLink, membershipsLink),
+            menuAnswer(settingsLink),
+            menuAnswer(membershipsLink, signedIn = false),
+        )
+        for (menu in free) assertFalse(premium(checks(premiumAnswer(false), menu)), menu)
+    }
+
+    @Test
+    fun theMenusLinksAreToldByIdOrAddressToo() {
+        fun says(vararg links: String) = AccountParse.musicPremium(InnerTube.json.parseToJsonElement(menuAnswer(*links)))
+        assertEquals(true, says("""{"navigationEndpoint":{"urlEndpoint":{"url":"https://www.youtube.com/paid_memberships"}}}"""))
+        assertEquals(false, says(membershipsLink, """{"navigationEndpoint":{"urlEndpoint":{"url":"https://music.youtube.com/music_premium"}}}"""))
+        assertEquals(false, says(membershipsLink, """{"navigationEndpoint":{"browseEndpoint":{"browseId":"SPunlimited"}}}"""))
+        assertNull(AccountParse.musicPremium(InnerTube.json.parseToJsonElement(premiumAnswer(true))))
+    }
+
+    @Test
+    fun aCheckThatCantBeReadBesideANoIsAFailureNotANo() {
+        assertFailsWith<java.io.IOException> { premium(checks(premiumAnswer(false), "{}")) }
+        assertFailsWith<java.io.IOException> { premium(checks(premiumAnswer(false), "<html>not JSON</html>")) }
+        assertFailsWith<java.io.IOException> { premium(checks(premiumAnswer(false), null)) }
+        assertFailsWith<java.io.IOException> { premium(checks(null, menuAnswer(offerLink))) }
+        assertFailsWith<java.io.IOException> { premium(checks(null, null)) }
+        assertTrue(premium(checks(null, menuAnswer(membershipsLink))))
+    }
+
+    @Test
+    fun anUnreadableMenuIsAskedAgainAfterFiveMinutes() = runBlocking {
+        var now = 0L
+        var menu = "{}"
+        val http = FakeHttp { req -> 200 to if (req.isPage()) page else if (req.isMenu()) menu else premiumAnswer(false) }
+        val res = StreamResolver(InnerTube(http.client), clock = { now })
+        assertFalse(res.isPremium(session))
+        menu = menuAnswer(membershipsLink)
+        now = StreamResolver.PREMIUM_RETRY_MS - 1
+        assertFalse(res.isPremium(session))
+        assertEquals(1, http.menuAsks())
+        now = StreamResolver.PREMIUM_RETRY_MS + 1
+        assertTrue(res.isPremium(session))
+        assertEquals(2, http.menuAsks())
+    }
+
+    @Test
+    fun aMenuThatFailsIsAskedOnlyOnce() = runBlocking {
+        var now = 0L
+        val http = FakeHttp { req ->
+            when {
+                req.isPage() -> 200 to page
+                req.isMenu() -> 503 to ""
+                else -> 200 to premiumAnswer(false)
+            }
+        }
+        val api = InnerTube(http.client)
+        assertFailsWith<java.io.IOException> { api.isPremium(session) }
+        assertEquals(1, http.menuAsks())
+        val res = StreamResolver(api, clock = { now })
+        assertFalse(res.isPremium(session))
+        assertEquals(2, http.menuAsks())
+        now = StreamResolver.PREMIUM_RETRY_MS - 1
+        assertFalse(res.isPremium(session))
+        assertEquals(2, http.menuAsks())
+        now = StreamResolver.PREMIUM_RETRY_MS + 1
+        assertFalse(res.isPremium(session))
+        assertEquals(3, http.menuAsks())
+    }
+
+    @Test
+    fun theMenuIsAskedForTheSessionsAccountSlotAndChannel() {
+        val http = checks(premiumAnswer(false), menuAnswer(membershipsLink))
+        val brand = Session("SAPISID=abc123", sessionIndex = 2, pageId = "1234", visitorData = "VISITOR")
+        assertTrue(runBlocking { InnerTube(http.client).isPremium(brand) })
+        val req = http.requests.single { it.isMenu() }
+        assertEquals("2", req.header("X-Goog-AuthUser"))
+        assertEquals("1234", req.header("X-Goog-PageId"))
+    }
+
+    @Test
+    fun theLogosYesNeedsNoMenu() {
+        val http = checks(premiumAnswer(true), null)
+        assertTrue(premium(http))
+        assertEquals(0, http.menuAsks())
+    }
+
+    @Test
+    fun premiumLiteIsNotPremium() {
+        val lite = """{"topbar":{"desktopTopbarRenderer":{"logo":{"topbarLogoRenderer":{"iconImage":{"iconType":"YOUTUBE_PREMIUM_LOGO"},"tooltipText":{"runs":[{"text":"YouTube Premium Lite Home"}]}}}}}}"""
+        assertFalse(premium(checks(lite, menuAnswer(offerLink, membershipsLink))))
+    }
+
+    @Test
+    fun aWebPlayerStreamBelowTwoFiftySixIsDropped() = runBlocking {
+        for (uploaded in listOf(false, true)) {
+            val http = server(premium = true, webItags = intArrayOf(251, 140))
+            val r = resolver(http).resolveFile("song1", Want.High, uploaded)
+            assertEquals(251, r.stream.itag)
+            assertEquals(if (uploaded) Source.TvSignedIn else Source.VisionOs, r.source)
+            assertEquals(Want.Play, r.want)
+            assertEquals(1, http.webPlayerAsks())
+        }
     }
 
     @Test

@@ -39,6 +39,14 @@ class QualityRulesTest {
     }
 
     @Test
+    fun untilAQualityIsPickedAPremiumAccountGetsHigh() {
+        assertEquals(Quality.High, QualityRules.effective(null, premium = true))
+        // Free, signed out or not known yet.
+        assertEquals(Quality.Standard, QualityRules.effective(null, premium = false))
+        for (q in Quality.entries) for (premium in listOf(false, true)) assertEquals(q, QualityRules.effective(q, premium))
+    }
+
+    @Test
     fun downloadsAreFetchedInTheFormatAndQualityAsked() {
         assertEquals(Want.Aac, QualityRules.download(Quality.Standard, DownloadFormat.Aac))
         assertEquals(Want.AacSaver, QualityRules.download(Quality.Saver, DownloadFormat.Aac))

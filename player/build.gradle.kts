@@ -38,6 +38,11 @@ dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.kotlinx.coroutines.core)
 
+    // Only raises the version Media3 brings in; see the version catalog.
+    constraints {
+        api(libs.guava)
+    }
+
     testImplementation(libs.junit)
     testImplementation(libs.kotlin.test.junit)
 }

@@ -431,7 +431,8 @@ class CommentsTest {
             val http = FakeHttp {
                 // Someone signs in before the answer is there.
                 if (next != null) api.account = next
-                200 to "{}"
+                // The Premium logo, so that the Premium check is this one request.
+                200 to """{"topbar":{"desktopTopbarRenderer":{"logo":{"topbarLogoRenderer":{"iconImage":{"iconType":"YOUTUBE_PREMIUM_LOGO"}}}}}}"""
             }
             http.setCookie = "SIDCC=fresh; Domain=.youtube.com; Path=/"
             api = InnerTube(http.client).also { it.account = session("u") }

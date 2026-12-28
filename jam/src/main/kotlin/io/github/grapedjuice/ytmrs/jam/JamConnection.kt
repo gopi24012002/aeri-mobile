@@ -32,7 +32,7 @@ sealed interface JamReason {
     data class Text(val text: String) : JamReason
 }
 
-/** What the connection reports. Times ([State.at], [Tick.at]) are local monotonic ms. */
+/** What the connection reports. Times ([State.at], [Tick.at]) are local ms, on the caller's clock. */
 sealed interface JamEvent {
     /** Joined, or joined again after the connection dropped. */
     data class Welcome(val you: String, val host: String, val control: Boolean, val queue: Boolean, val members: List<Member>) : JamEvent
@@ -63,6 +63,8 @@ class JamConnection(
     create: Boolean,
     private val name: String,
     scope: CoroutineScope,
+    /** The clock the events' times are on: the caller's own. */
+    private val now: () -> Long,
     private val base: String = JamCodes.SERVER,
     private val wall: () -> Long = System::currentTimeMillis,
     private val mono: () -> Long = { System.nanoTime() / 1_000_000 },
@@ -313,8 +315,8 @@ class JamConnection(
         return null
     }
 
-    /** When (local monotonic ms) the server time [ts] was. */
-    private fun at(ts: Long): Long = mono() - clock.age(ts, wall())
+    /** When (on the caller's clock, [now]) the server time [ts] was. */
+    private fun at(ts: Long): Long = now() - clock.age(ts, wall())
 
     companion object {
         const val CONNECT_MS = 10_000L

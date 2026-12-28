@@ -48,6 +48,9 @@ data class ListInfo(val name: String, val songs: Int, val whole: Boolean, val ch
 /** A song the listener has to look at. */
 data class Doubt(val place: Int, val song: WantedSong, val answer: Answer)
 
+/** One of the listener's Spotify playlists, and whether it is ticked. */
+data class Pick(val list: SpotifyList, val on: Boolean)
+
 /** The import, as it is shown. */
 data class ImportState(
     val step: ImportStep = ImportStep.None,
@@ -55,9 +58,11 @@ data class ImportState(
     val running: Boolean = false,
     /** Why it stopped, if something went wrong. */
     val problem: ImportProblem? = null,
+    /** Shown after the words for [problem]: see [ImportError.code]. */
+    val code: String? = null,
     val lists: List<ListInfo> = emptyList(),
     val to: ImportTo = ImportTo.Phone,
-    /** How far the step is. */
+    /** How far the step is. While Spotify playlists are read these count playlists; [total] is 0 while something else is. */
     val done: Int = 0,
     val total: Int = 0,
     /** Songs that go in a playlist so far, and those looked for in all. */
@@ -69,6 +74,13 @@ data class ImportState(
     val skipped: Int = 0,
     /** Songs the source has that could not be read; [SpotifyPlaylist.UNKNOWN] when nobody knows how many. */
     val unread: Int = 0,
+    /** Podcasts and the listener's own files among the songs. */
+    val others: Int = 0,
+    /** Playlists that could not be read at all. */
+    val missed: Int = 0,
+    /** The playlists to pick from, and whose they are. */
+    val picks: List<Pick> = emptyList(),
+    val who: String? = null,
 )
 
 /**
@@ -83,6 +95,7 @@ class Importer(
     private val file: () -> File,
     private val search: SongSearch,
     private val spotify: suspend (String) -> ReadLists,
+    private val library: SpotifyReader,
     private val maker: PlaylistMaker,
     private val awake: Flow<Boolean>,
     private val scope: CoroutineScope,
@@ -94,8 +107,30 @@ class Importer(
     private var run: ImportRun? = null
     private var job: Job? = null
     private var looked = false
-    private var problem: ImportProblem? = null
+
+    /** What went wrong, until something is tried again. */
+    private var wrong: ImportError? = null
     private var shownMs = 0L
+
+    /** What is being read, before there is an import. */
+    private class Reading(val fromLibrary: Boolean, val total: Int = 0, var done: Int = 0)
+
+    /** The listener's Spotify library, while they pick: what is ticked, and the playlists read so far (null for one that can't be had). */
+    private class Picking(val library: SpotifyLibrary) {
+        val on = HashSet<String>()
+        val read = HashMap<String, SpotifySongs?>()
+    }
+
+    private var reading: Reading? = null
+
+    /** Null while there is an import: that needs Spotify no more. */
+    private var picking: Picking? = null
+
+    /** The sign-in ended while the ticked playlists were read: with a new one that goes on by itself. */
+    private var cut = false
+
+    /** Somebody signed in to Spotify, and it isn't known yet whether [picking] is theirs: nothing of it is read before that. */
+    private var unsure = false
 
     private val _state = MutableStateFlow(ImportState())
     val state: StateFlow<ImportState> = _state.asStateFlow()
@@ -127,7 +162,7 @@ class Importer(
     fun offerLink(link: String) {
         load()
         // After what that finds: one thing at a time here.
-        scope.launch { if (run.let { it == null || it.step == ImportStep.Done }) readLink(link) }
+        scope.launch { if (!underWay() && picking == null && job?.isActive != true) readLink(link) }
     }
 
     private fun read(what: suspend () -> ReadLists) {
@@ -135,26 +170,189 @@ class Importer(
             looked = true
             ended()
             if (job?.isActive == true) return@launch
-            problem = null
-            _state.value = ImportState(ImportStep.Reading, running = true)
-            job = scope.launch {
-                try {
-                    val read = what()
-                    if (read.lists.sumOf { it.songs.size } == 0) throw ImportError(ImportProblem.NoSongs)
-                    run = ImportRun.begin(place, read)
-                    // One playlist needs no choice; a whole library is not what most people mean.
-                    val lists = read.lists.indices.filter { read.lists.size == 1 || !read.lists[it].whole }.toSet()
-                    run?.choose(lists, if (maker.account != null) ImportTo.Account else ImportTo.Phone, maker.account)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    problem = (e as? ImportError)?.problem ?: ImportProblem.Unreadable
-                } catch (e: OutOfMemoryError) {
-                    problem = ImportProblem.TooBig
+            reads(Reading(fromLibrary = false)) {
+                val read = what()
+                if (read.lists.sumOf { it.songs.size } == 0) throw ImportError(ImportProblem.NoSongs)
+                // One playlist needs no choice; a whole library is not what most people mean.
+                begin(read, read.lists.indices.filter { read.lists.size == 1 || !read.lists[it].whole }.toSet())
+            }
+        }
+    }
+
+    /** Reads with [what] as the one thing being done, then does [next]. What goes wrong is shown. */
+    private fun reads(now: Reading, next: () -> Unit = { show() }, what: suspend () -> Unit) {
+        wrong = null
+        reading = now
+        show()
+        job = scope.launch {
+            try {
+                what()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Ended meanwhile: nobody waits for it.
+                currentCoroutineContext().ensureActive()
+                wrong = e as? ImportError ?: ImportError(ImportProblem.Unreadable)
+            } catch (e: OutOfMemoryError) {
+                currentCoroutineContext().ensureActive()
+                wrong = ImportError(ImportProblem.TooBig)
+            }
+            reading = null
+            job = null
+            next()
+        }
+    }
+
+    /** Makes an import of what was [read], with the lists at [chosen] ticked. */
+    private fun begin(read: ReadLists, chosen: Set<Int>) {
+        val r = ImportRun.begin(place, read)
+        run = r
+        picking = null
+        cut = false
+        r.choose(chosen, if (maker.account != null) ImportTo.Account else ImportTo.Phone, maker.account)
+    }
+
+    // ------------------------------------------------------------------ the listener's own Spotify playlists
+
+    /** Reads which playlists the Spotify account has, for the listener to pick from; again when that was done before. Not when an import is there to go on with. */
+    fun readLibrary() = openLibrary(goesOn = false)
+
+    /** Somebody just signed in to Spotify: reads the library, unless an import is there to go on with, and then goes on where the old sign-in ended. */
+    fun signedIn() = openLibrary(goesOn = true)
+
+    private fun openLibrary(goesOn: Boolean) {
+        load()
+        // After what that finds: one thing at a time here.
+        scope.launch {
+            if (goesOn) {
+                unsure = true
+                // Begun with another sign-in, it must not end with this one.
+                val now = reading
+                if (now?.fromLibrary == true) {
+                    if (now.total > 0) cut = true
+                    endReading()
                 }
-                job = null
+            }
+            ended()
+            if (!underWay() && job?.isActive != true) askLibrary(goesOn)
+        }
+    }
+
+    /** Reads the library; with [goesOn] then the ticked playlists too, if that was cut off and it is the same account's. */
+    private fun askLibrary(goesOn: Boolean) {
+        // An import that is done makes room.
+        run = null
+        var again = false
+        reads(Reading(fromLibrary = true), next = { if (again) readTicked() else show() }) {
+            val same = hold(library.library())
+            again = goesOn && same && cut
+            cut = false
+        }
+    }
+
+    /** Stops the reading of the library, or of the ticked playlists. */
+    private fun endReading() {
+        job?.cancel()
+        job = null
+        reading = null
+    }
+
+    /** Takes [library] in place of the one there was. True when it is the same account's: then what was read of it stays. */
+    private fun hold(library: SpotifyLibrary): Boolean {
+        val before = picking
+        val same = before != null && library.account != null && library.account == before.library.account
+        val ids = library.lists.mapTo(HashSet()) { it.id }
+        val new = Picking(library)
+        if (before != null) {
+            // Liked Songs have the same id in every account, and are not the same songs.
+            before.on.filterTo(new.on) { it in ids && (same || it != SpotifyList.LIKED) }
+            if (same) new.read += before.read.filterKeys { it in ids }
+        }
+        picking = new
+        unsure = false
+        return same
+    }
+
+    /** Ticks or unticks the Spotify playlist [id]. */
+    fun pick(id: String) = whilePicking { p ->
+        if (p.library.lists.any { it.id == id } && !p.on.remove(id)) p.on += id
+    }
+
+    /** Ticks or unticks all of them. */
+    fun pickAll(on: Boolean) = whilePicking { p ->
+        p.on.clear()
+        if (on) p.library.lists.mapTo(p.on) { it.id }
+    }
+
+    private fun whilePicking(what: (Picking) -> Unit) {
+        scope.launch {
+            if (reading == null) picking?.let(what)
+            show()
+        }
+    }
+
+    /** The choice is made: reads the songs of the ticked playlists, but not again those it has. */
+    fun readPicks() {
+        scope.launch {
+            ended()
+            if (job?.isActive == true) return@launch
+            if (unsure && picking?.on?.isNotEmpty() == true) {
+                // Whose playlists these are comes first.
+                cut = true
+                askLibrary(goesOn = true)
+            } else {
+                readTicked()
+            }
+        }
+    }
+
+    private fun readTicked() {
+        val p = picking ?: return show()
+        val lists = p.library.lists.filter { it.id in p.on }
+        if (lists.isEmpty()) return show()
+        cut = false
+        val now = Reading(fromLibrary = true, total = lists.size, done = lists.count { it.id in p.read })
+        reads(now) {
+            for (l in lists) {
+                if (l.id in p.read) continue
+                p.read[l.id] = try {
+                    library.songs(l)
+                } catch (e: ImportError) {
+                    cut = e.problem == ImportProblem.SpotifySignedOut
+                    throw e
+                }
+                now.done++
                 show()
             }
+            val had = lists.mapNotNull { l -> p.read[l.id]?.let { l to it } }
+            if (had.all { (_, s) -> s.songs.isEmpty() }) {
+                // Tried again, those that could not be had are asked for again.
+                p.read.values.removeAll { it == null }
+                throw ImportError(ImportProblem.NoSongs)
+            }
+            val read = ReadLists(
+                lists = had.map { (l, s) -> WantedList(l.name, s.songs) },
+                skipped = had.sumOf { (_, s) -> s.skipped },
+                unread = had.sumOf { (_, s) -> s.unread },
+                others = had.sumOf { (_, s) -> s.others },
+                missed = lists.size - had.size,
+            )
+            begin(read, read.lists.indices.toSet())
+        }
+    }
+
+    /** The listener signed out of Spotify: there is nothing to pick from any more. An import, or a file being read, goes on. */
+    fun signedOut() {
+        scope.launch {
+            val ending = reading?.fromLibrary == true
+            if (ending) endReading()
+            // By itself: it waits until what was just stopped has let go, and nothing here has to wait for that.
+            scope.launch { library.forget() }
+            if (!ending && picking == null) return@launch
+            picking = null
+            cut = false
+            wrong = null
+            show()
         }
     }
 
@@ -214,6 +412,8 @@ class Importer(
             r.hold(true)
             val ending = job
             ending?.cancel()
+            // A file read after an import that is done.
+            reading = null
             show()
             ending?.join()
             if (job === ending) job = null
@@ -227,7 +427,10 @@ class Importer(
             val ending = job.takeIf { run?.step == ImportStep.Saving }
             job?.cancel()
             run = null
-            problem = null
+            reading = null
+            picking = null
+            cut = false
+            wrong = null
             show()
             // One being made notes itself in the file, which goes after that.
             ending?.join()
@@ -235,6 +438,9 @@ class Importer(
             place.delete()
         }
     }
+
+    /** There is an import to go on with. */
+    private fun underWay(): Boolean = run.let { it != null && it.step != ImportStep.Done }
 
     /** Waits for what was told to stop: a playlist being made just then is made first, and noted, so that it is not made again. */
     private suspend fun ended() {
@@ -253,7 +459,7 @@ class Importer(
         val r = run ?: return show()
         if (job?.isActive == true) return
         if (r.step != ImportStep.Searching && r.step != ImportStep.Checking && r.step != ImportStep.Saving) return show()
-        problem = null
+        wrong = null
         job = scope.launch {
             try {
                 if (r.step == ImportStep.Searching) {
@@ -274,11 +480,11 @@ class Importer(
             } catch (e: Exception) {
                 // Ended meanwhile: nobody waits for it.
                 if (run !== r) throw CancellationException("dropped", e)
-                problem = why(e)
+                wrong = why(e)
             }
             job = null
             show()
-            if (problem != null || r.step == ImportStep.Review || r.step == ImportStep.Done) _stops.tryEmit(_state.value)
+            if (wrong != null || r.step == ImportStep.Review || r.step == ImportStep.Done) _stops.tryEmit(_state.value)
         }
         show()
     }
@@ -286,11 +492,11 @@ class Importer(
     /** Something came up for the song, but not surely the song. */
     private fun undecided(a: Answer?): Boolean = a != null && !a.sure && a.decision == null && (a.match != null || a.candidates.isNotEmpty())
 
-    private fun why(e: Exception): ImportProblem = when {
-        e is ImportError -> e.problem
-        e is NotSignedIn || e is Revoked || (e is ApiError && e.status == 401) -> ImportProblem.Account
-        e is ApiError && (e.status == 403 || e.status == 429) -> ImportProblem.Refused
-        else -> ImportProblem.Offline
+    private fun why(e: Exception): ImportError = when {
+        e is ImportError -> e
+        e is NotSignedIn || e is Revoked || (e is ApiError && e.status == 401) -> ImportError(ImportProblem.Account)
+        e is ApiError && (e.status == 403 || e.status == 429) -> ImportError(ImportProblem.Refused)
+        else -> ImportError(ImportProblem.Offline)
     }
 
     // ------------------------------------------------------------------ searching
@@ -437,7 +643,21 @@ class Importer(
     }
 
     private fun shown(): ImportState {
-        val r = run ?: return ImportState(problem = problem)
+        val p = picking
+        val now = reading
+        if (now != null || p != null) {
+            return ImportState(
+                step = if (now != null) ImportStep.Reading else ImportStep.Picking,
+                running = now != null,
+                problem = wrong?.problem,
+                code = wrong?.code,
+                done = now?.done ?: 0,
+                total = now?.total ?: 0,
+                picks = p?.let { held -> held.library.lists.map { Pick(it, it.id in held.on) } }.orEmpty(),
+                who = p?.library?.name,
+            )
+        }
+        val r = run ?: return ImportState(problem = wrong?.problem, code = wrong?.code)
         val wanted = r.wanted
         val answers = wanted.map { it to r.answer(it) }
         val searching = r.step == ImportStep.Searching
@@ -448,7 +668,8 @@ class Importer(
         return ImportState(
             step = r.step,
             running = job?.isActive == true,
-            problem = problem,
+            problem = wrong?.problem,
+            code = wrong?.code,
             lists = lists,
             to = r.to,
             done = when {
@@ -463,6 +684,8 @@ class Importer(
             missing = open.filter { it.answer.candidates.isEmpty() && it.answer.match == null }.map { it.song },
             skipped = r.skipped,
             unread = r.unread,
+            others = r.others,
+            missed = r.missed,
         )
     }
 

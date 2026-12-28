@@ -1,5 +1,6 @@
 package io.github.grapedjuice.ytmrs.innertube
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -249,8 +250,34 @@ class InnerTube(
         for ((k, v) in session.headers(origin, clock() / 1000)) b.header(k, v)
     }
 
+    /** What files are sent with ([uploadClient]). */
+    internal val uploadHttp: OkHttpClient by lazy { uploadClient(http) }
+
+    /**
+     * The headers of a request as the signed-in website makes it, still without an address, and the
+     * session it is signed with. Only as [who]: with another account signed in by then it fails
+     * with [OtherAccount].
+     */
+    internal suspend fun requestAsWho(who: Who): Pair<Request.Builder, Session> {
+        val w = web(fresh = false)
+        if (unavailable) throw Unavailable()
+        val session = account ?: throw NotSignedIn()
+        if (session.who != who) throw OtherAccount()
+        val visitor = session.visitorData ?: w.visitorData
+        val req = Request.Builder()
+            .header("User-Agent", WEB_UA)
+            .header("Origin", ORIGIN)
+            .header("X-Origin", ORIGIN)
+            .header("Referer", "$ORIGIN/")
+            .header("X-YouTube-Client-Name", "67")
+            .header("X-YouTube-Client-Version", w.version)
+        if (visitor.isNotEmpty()) req.header("X-Goog-Visitor-Id", visitor)
+        sign(req, session, ORIGIN)
+        return req to session
+    }
+
     /** Takes in the cookies Google replaced while answering [from], and has the session saved. They don't go to another account. */
-    private fun keep(setCookies: List<String>, from: Session) {
+    internal fun keep(setCookies: List<String>, from: Session) {
         if (setCookies.isEmpty()) return
         synchronized(this) {
             val cur = account ?: return
@@ -353,10 +380,34 @@ class InnerTube(
     }
 
     /**
-     * Whether [session]'s account has Premium: youtube.com shows its Premium logo (or says Premium
-     * in the logo's tooltip) in the page header for an account that has it.
+     * Whether [session]'s account has Premium: YouTube Premium, which youtube.com's logo shows, or
+     * YouTube Music Premium, which the logo doesn't show for an account with that alone and
+     * YouTube Music's account menu does. Either yes is enough, and the menu is only asked when the
+     * logo didn't give one. Fails with an [IOException] when neither said yes and one of the two
+     * couldn't be asked or read.
      */
     suspend fun isPremium(session: Session): Boolean {
+        val logo = runCatching { logoSaysPremium(session) }.onFailure { if (it is CancellationException) throw it }
+        if (logo.getOrNull() == true) return true
+        val menu = runCatching { menuSaysPremium(session) }.onFailure { if (it is CancellationException) throw it }
+        if (menu.getOrNull() == true) return true
+        (logo.exceptionOrNull() ?: menu.exceptionOrNull())?.let { throw IOException("couldn't tell whether the account has Premium", it) }
+        return false
+    }
+
+    /**
+     * Whether YouTube Music's account menu, asked in English, is a Music Premium member's. Asked
+     * once, without the usual retries: a song that is starting waits for this.
+     */
+    private suspend fun menuSaysPremium(session: Session): Boolean =
+        AccountParse.musicPremium(callOnce("account/account_menu", buildJsonObject {}, YtLocale.ENGLISH.hl, fresh = false, session, once = false))
+            ?: throw IOException("no account menu")
+
+    /**
+     * Whether youtube.com shows its Premium logo (or says Premium in the logo's tooltip) in the
+     * page header, as it does for an account with YouTube Premium.
+     */
+    private suspend fun logoSaysPremium(session: Session): Boolean {
         val body = buildJsonObject {
             putJsonObject("context") {
                 putJsonObject("client") {
@@ -386,8 +437,10 @@ class InnerTube(
             val text = resp.body.wholeText()
             if (!resp.isSuccessful) throw ApiError(resp.code, "")
             val logo = json.parseToJsonElement(text)["topbar"]["desktopTopbarRenderer"]["logo"]["topbarLogoRenderer"]
-            return logo["iconImage"]["iconType"].str == "YOUTUBE_PREMIUM_LOGO" ||
-                logo["tooltipText"].toString().lowercase().contains("premium")
+            val tooltip = logo["tooltipText"].toString().lowercase()
+            // Premium Lite doesn't come with the 256 kbps streams.
+            if (tooltip.contains("premium lite")) return false
+            return logo["iconImage"]["iconType"].str == "YOUTUBE_PREMIUM_LOGO" || tooltip.contains("premium")
         }
     }
 

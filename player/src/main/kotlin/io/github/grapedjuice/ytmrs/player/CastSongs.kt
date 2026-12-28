@@ -58,7 +58,8 @@ internal class CastSongs(private val services: YtmServices) : CastSource {
             fun kept(): Resolved? = services.songCache.whole(mediaId, services.resolver.wantNow(), online)
             // Offline nobody else has to be asked first.
             if (!online) kept()?.let { return@find it }
-            val youtube: suspend () -> Resolved = { kept() ?: services.resolver.resolve(mediaId, uploaded = track.uploaded) }
+            fun lesser(): Resolved? = services.songCache.whole(mediaId, services.resolver.wantNow(), online = false)
+            val youtube: suspend () -> Resolved = { keptOrAsked(::kept, ::lesser) { services.resolver.resolve(mediaId, uploaded = track.uploaded) } }
             if (services.audio.none) {
                 youtube()
             } else {
@@ -81,8 +82,8 @@ internal class CastSongs(private val services: YtmServices) : CastSource {
         val want = QualityRules.download(services.playbackPrefs.streamQuality(services.isMetered()), DownloadFormat.Aac)
         val found: Resolved.File = find {
             services.songCache.ready()
-            services.songCache.whole(mediaId, want, services.online.value)?.takeIf { !it.stream.opus }
-                ?: services.resolver.resolveFile(mediaId, want, uploaded = track.uploaded)
+            fun kept(online: Boolean): Resolved.File? = services.songCache.whole(mediaId, want, online)?.takeIf { !it.stream.opus }
+            keptOrAsked({ kept(services.online.value) }, { kept(false) }) { services.resolver.resolveFile(mediaId, want, uploaded = track.uploaded) }
         }
         if (found.stream.opus) throw CastUnavailableException("the song has no AAC file")
         return file(mediaId, found)

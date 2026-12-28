@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.buildJsonObject
@@ -114,6 +115,17 @@ class DownloadIndex(path: () -> File) {
         _entries.value = list
         byId = list.associateBy { it.id }
     }
+
+    /** Runs [f] on the entries once the file is read, off the main thread. */
+    fun whenLoaded(f: (List<Downloaded>) -> Unit) {
+        scope.launch {
+            load()
+            f(_entries.value)
+        }
+    }
+
+    /** Waits until the file is read. */
+    suspend fun loaded() = withContext(disk) { load() }
 
     /** The entry of [id], from any thread (the playback thread asks). */
     operator fun get(id: String): Downloaded? = byId[id]

@@ -14,6 +14,7 @@ import io.github.grapedjuice.ytmrs.player.sources.SourceList
 import io.github.grapedjuice.ytmrs.player.sources.SourcePrivacy
 import io.github.grapedjuice.ytmrs.player.sources.WaitingSource
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
@@ -21,6 +22,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.time.LocalDateTime
+import java.util.Base64
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -211,6 +213,27 @@ class BackupStoreTest {
         assertEquals(listOf(open, secret), UserSource.read(with.secrets.all["sources"]!!))
         // A secret that no backup takes along.
         assertNull(with.secrets.text("other"))
+    }
+
+    @Test
+    fun theSignInToSpotifyIsInNoBackup() {
+        val phone = Phone(tmp.newFolder(), FakeSettings(), FakeSecrets("session" to """{"cookie":"SID=1"}""", "spotify" to "made-up"))
+        assertEquals(setOf("session"), phone.store.collect(tmp.newFolder(), signIns = true)?.keys)
+        // Nor in the copy a restore can be undone from.
+        val copy = tmp.newFolder()
+        phone.store.collect(copy, signIns = false, whole = true)
+        assertTrue(copy.walk().filter { it.isFile }.none { "made-up" in it.readText() || "spotify" in it.readText() })
+        val new = empty()
+        restore(zip(phone, signIns = true), new)
+        assertEquals("""{"cookie":"SID=1"}""", new.secrets.text("session"))
+        assertNull(new.secrets.text("spotify"))
+        // One that somebody put in a backup is not taken from it.
+        val dir = tmp.newFolder()
+        val given = JsonObject(phone.store.collect(dir, signIns = true).orEmpty() + ("spotify" to JsonPrimitive(Base64.getEncoder().encodeToString("made-up".toByteArray()))))
+        val other = empty()
+        restore(ByteArrayOutputStream().also { BackupZip.write(dir, given, it) }.toByteArray(), other)
+        assertEquals("""{"cookie":"SID=1"}""", other.secrets.text("session"))
+        assertNull(other.secrets.text("spotify"))
     }
 
     /** Every entry of a backup as text. */

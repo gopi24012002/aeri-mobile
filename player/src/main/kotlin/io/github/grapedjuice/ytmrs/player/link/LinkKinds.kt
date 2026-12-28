@@ -38,6 +38,7 @@ internal fun linkKinds(services: YtmServices, arrived: (Int) -> Unit): List<Link
         { services.hidden.keep(it) }, { services.hidden.number() },
     ),
     SourcesKind(services.sources.list, { services.sources.check(it) }, arrived),
+    PlaysKind(services.listening.keep, services.listening.changes, { services.listening.plays() }, { services.listening.mergeLinked(it) }),
 )
 
 /** The sound's settings, each under its name in the computer's settings and written as it is there. */

@@ -1,6 +1,15 @@
 package io.github.grapedjuice.ytmrs.player.transfer
 
 import io.github.grapedjuice.ytmrs.innertube.TrackJson
+import io.github.grapedjuice.ytmrs.innertube.get
+import io.github.grapedjuice.ytmrs.innertube.str
+import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -31,6 +40,8 @@ class SpotifyPlaylistTest {
         assertEquals("Hits", p.name)
         assertEquals("pass", p.pass)
         assertEquals(listOf(WantedSong("One", listOf("Ann", "Bo"), duration = 200)), p.songs)
+        assertEquals(1, p.others)
+        assertEquals(0, p.skipped)
         assertNull(SpotifyPlaylist.page("""<script id="__NEXT_DATA__">{"props":{"pageProps":{"status":404}}}</script>"""))
         assertNull(SpotifyPlaylist.page("<html></html>"))
     }
@@ -47,6 +58,27 @@ class SpotifyPlaylistTest {
         assertEquals(150, p.total)
         assertEquals(3, p.rows)
         assertEquals(listOf(WantedSong("One", listOf("Ann", "Bo"), "Disc", 216)), p.songs)
+        assertEquals(1, p.others)
+        assertEquals(1, p.skipped)
         assertNull(SpotifyPlaylist.part(TrackJson.read("""{"errors":[{"message":"PersistedQueryNotFound"}]}""")))
+    }
+
+    @Test
+    fun aLinkIsReadWithoutASignIn() = runBlocking<Unit> {
+        val asked = ArrayList<Request>()
+        val page = """<script id="__NEXT_DATA__">{"props":{"pageProps":{"state":{"data":{"entity":{"name":"Hits","trackList":[{"title":"One"}]}},"settings":{"session":{"accessToken":"pass"}}}}}}</script>"""
+        val songs = """{"data":{"playlistV2":{"content":{"totalCount":4,"items":[{"itemV2":{"data":{"__typename":"Track","name":"One"}}},
+            {"itemV2":{"__typename":"EpisodeOrChapterResponseWrapper","data":{"__typename":"Episode","name":"Talk"}}},{"itemV2":{"data":{"__typename":"LocalTrack","name":"Mine"}}},null]}}}}"""
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val r = chain.request()
+            asked += r
+            Response.Builder().request(r).protocol(Protocol.HTTP_1_1).code(200).message("x").body((if (r.method == "GET") page else songs).toResponseBody()).build()
+        }.build()
+        assertEquals(ReadLists(listOf(WantedList("Hits", listOf(WantedSong("One")))), skipped = 1, others = 2), SpotifyPlaylist(http).read("https://open.spotify.com/playlist/$id"))
+        assertEquals(listOf("/embed/playlist/$id", "/pathfinder/v2/query"), asked.map { it.url.encodedPath })
+        assertTrue(asked.all { it.header("Cookie") == null })
+        val sent = TrackJson.read(Buffer().also { asked.last().body!!.writeTo(it) }.readUtf8())
+        assertEquals("fetchPlaylistContents", sent["operationName"].str)
+        assertEquals("e4b2953f160e58e38ac025d79b5a9b3aceee5c4c716598e9830bfceb69faff5f", sent["extensions"]["persistedQuery"]["sha256Hash"].str)
     }
 }

@@ -107,26 +107,38 @@ fun CoverPx(thumbs: List<Thumb>, px: Int, modifier: Modifier = Modifier, shape: 
     val context = LocalPlatformContext.current
     val bucket = coverBucket(px)
     val url = coverUrl(thumbs, bucket)
-    val request = remember(url, bucket, overlay, trimEdges) {
-        ImageRequest.Builder(context).data(url).size(bucket).scale(Scale.FILL)
-            .apply {
-                if (overlay) crossfade(false)
-                if (trimEdges) transformations(io.github.grapedjuice.ytmrs.TrimDarkEdges())
-            }
-            .build()
-    }
     RetryImage { failed ->
+        // This size didn't load: the large one is tried before the placeholder.
+        val larger = remember(url) { androidx.compose.runtime.mutableStateOf<String?>(null) }
+        val data = larger.value ?: url
+        val request = remember(data, bucket, overlay, trimEdges) {
+            ImageRequest.Builder(context).data(data).size(bucket).scale(Scale.FILL)
+                .apply {
+                    if (overlay) crossfade(false)
+                    if (trimEdges) transformations(io.github.grapedjuice.ytmrs.TrimDarkEdges())
+                }
+                .build()
+        }
         AsyncImage(
             model = request,
             contentDescription = null,
             contentScale = ContentScale.Crop,
             placeholder = if (overlay) null else ColorPainter(Ytm.placeholder),
             error = if (overlay) null else ColorPainter(Ytm.placeholder),
-            onError = { failed() },
+            onError = {
+                val next = coverFallback(thumbs, data)
+                if (next != null) larger.value = next else failed()
+            },
             modifier = if (overlay) modifier.clip(shape) else modifier.clip(shape).background(Ytm.placeholder),
         )
     }
 }
+
+/**
+ * What to load when [url] didn't: the cover at 1200, the one size every download has kept.
+ * Null when that is what failed.
+ */
+internal fun coverFallback(thumbs: List<Thumb>, url: String?): String? = coverUrl(thumbs, 1200)?.takeIf { it != url }
 
 /** How wide the window is, for covers whose box follows it. */
 @Composable
@@ -219,11 +231,11 @@ fun SectionTitle(title: String, modifier: Modifier = Modifier, size: TextUnit = 
 
 /** A pill button on the translucent surface (Edit, Clear all, More). */
 @Composable
-fun PillButton(label: String, onClick: () -> Unit, background: Color = Ytm.surface2, padding: Dp = 14.dp, fontSize: TextUnit = 13.sp) {
+fun PillButton(label: String, onClick: () -> Unit, background: Color = Ytm.surface2, padding: Dp = 14.dp, fontSize: TextUnit = 13.sp, modifier: Modifier = Modifier) {
     // Drawn 32 tall (taller with large text); taps land in 48.
     val press = remember { MutableInteractionSource() }
     Box(
-        modifier = Modifier.minTouchTarget().clickable(interactionSource = press, indication = null, onClick = onClick),
+        modifier = modifier.minTouchTarget().clickable(interactionSource = press, indication = null, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         val shape = Ytm.corners.button(16)

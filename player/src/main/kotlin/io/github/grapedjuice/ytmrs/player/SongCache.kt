@@ -41,11 +41,14 @@ import io.github.grapedjuice.ytmrs.innertube.Want
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 import java.util.TreeSet
 import java.util.concurrent.ConcurrentHashMap
 
@@ -124,10 +127,24 @@ internal object SongCopies {
 
     /**
      * The copy to play when a song is wanted as [want]: the best one, if it is as good as that.
-     * A lesser one only does when there is no network to get a better one with ([online] false).
+     * A lesser one only does when a better one can't be had ([online] false): there is no
+     * network, or asking for it failed ([keptOrAsked]).
      */
     fun choose(copies: List<SongCopy>, want: Want, online: Boolean): SongCopy? =
         copies.maxByOrNull { rank(it.want) }?.takeIf { !online || rank(it.want) >= rank(want) }
+}
+
+/**
+ * A song from what is [kept] of it, when that will do, else from [ask]. Should asking fail for
+ * the network's sake (or YouTube turn it down), the [lesser] copy plays instead; with none, the
+ * failure stands. A weak signal is "online" too, and a whole copy on the phone beats silence.
+ */
+internal suspend fun <T : Any> keptOrAsked(kept: () -> T?, lesser: () -> T?, ask: suspend () -> T): T = kept() ?: try {
+    ask()
+} catch (e: IOException) {
+    // Given up on meanwhile: nothing is wanted any more.
+    currentCoroutineContext().ensureActive()
+    lesser() ?: throw e
 }
 
 /**

@@ -52,6 +52,9 @@ enum class Quality { Standard, Saver, High }
 
 /** Which format each setting asks for, and on which network: pure, so the rules are tested. */
 object QualityRules {
+    /** The quality in force: the one [picked], else High for an account with [premium] and Standard for any other. */
+    fun effective(picked: Quality?, premium: Boolean): Quality = picked ?: if (premium) Quality.High else Quality.Standard
+
     /** The quality to stream in: the mobile-data choice on a metered network when there is one, else the Wi-Fi one. */
     fun streaming(wifi: Quality, mobile: Quality?, metered: Boolean): Quality = if (metered && mobile != null) mobile else wifi
 
@@ -100,8 +103,10 @@ class PlaybackPrefs(context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + disk)
     private val prefs by lazy { app.getSharedPreferences("playback", Context.MODE_PRIVATE) }
 
-    private val _quality = MutableStateFlow(Quality.Standard)
-    val quality: StateFlow<Quality> = _quality.asStateFlow()
+    private val picked = PickedQuality()
+
+    /** The quality in force: with none picked, it follows the account ([setPremium]). */
+    val quality: StateFlow<Quality> = picked.quality
     private val _skipSilence = MutableStateFlow(false)
     val skipSilence: StateFlow<Boolean> = _skipSilence.asStateFlow()
     private val _normalization = MutableStateFlow(Normalization.Normal)
@@ -134,6 +139,10 @@ class PlaybackPrefs(context: Context) {
 
     /** The last song plays on when the app opens. */
     val resumeOnOpen: StateFlow<Boolean> = _resumeOnOpen.asStateFlow()
+    private val _stopWhenClosed = MutableStateFlow(false)
+
+    /** Swiping the app away in recent apps stops the music. */
+    val stopWhenClosed: StateFlow<Boolean> = _stopWhenClosed.asStateFlow()
     private val _skipOnDislike = MutableStateFlow(false)
 
     /** Dislike goes on to the next song once the dislike is kept (off, as on the desktop). */
@@ -188,7 +197,7 @@ class PlaybackPrefs(context: Context) {
     val smartShuffle: StateFlow<Boolean> = _smartShuffle.asStateFlow()
 
     /** The quality to stream in right now: [metered] says whether the phone is on a metered network. */
-    fun streamQuality(metered: Boolean): Quality = QualityRules.streaming(_quality.value, _mobileQuality.value, metered)
+    fun streamQuality(metered: Boolean): Quality = QualityRules.streaming(quality.value, _mobileQuality.value, metered)
 
     /** When something last played here, in unix seconds (0: never): what another device's play is judged against. */
     @Volatile var listenedAt: Long = 0L
@@ -203,7 +212,7 @@ class PlaybackPrefs(context: Context) {
 
     init {
         scope.launch {
-            _quality.value = Quality.entries.getOrNull(prefs.getInt(QUALITY, 0)) ?: Quality.Standard
+            picked.read(prefs, QUALITY)
             _skipSilence.value = prefs.getBoolean(SKIP_SILENCE, false)
             _normalization.value = Normalization.entries.getOrNull(prefs.getInt(NORMALIZE, 1)) ?: Normalization.Normal
             _hideExplicit.value = prefs.getBoolean(HIDE_EXPLICIT, false)
@@ -214,6 +223,7 @@ class PlaybackPrefs(context: Context) {
             _downloadLiked.value = prefs.getBoolean(DOWNLOAD_LIKED, false)
             _fadePause.value = prefs.getBoolean(FADE_PAUSE, true)
             _resumeOnOpen.value = prefs.getBoolean(RESUME_ON_OPEN, false)
+            _stopWhenClosed.value = prefs.getBoolean(STOP_WHEN_CLOSED, false)
             _pickUpQueue.value = prefs.getBoolean(PICK_UP_QUEUE, true)
             _skipOnDislike.value = prefs.getBoolean(SKIP_ON_DISLIKE, false)
             _youtubeLinks.value = prefs.getBoolean(YOUTUBE_LINKS, false)
@@ -344,6 +354,11 @@ class PlaybackPrefs(context: Context) {
         scope.launch { prefs.edit { putBoolean(RESUME_ON_OPEN, on) } }
     }
 
+    fun setStopWhenClosed(on: Boolean) {
+        _stopWhenClosed.value = on
+        scope.launch { prefs.edit { putBoolean(STOP_WHEN_CLOSED, on) } }
+    }
+
     fun setSkipOnDislike(on: Boolean) {
         _skipOnDislike.value = on
         scope.launch { prefs.edit { putBoolean(SKIP_ON_DISLIKE, on) } }
@@ -365,8 +380,14 @@ class PlaybackPrefs(context: Context) {
         scope.launch { prefs.edit { putLong(LISTENED_AT, unixSec) } }
     }
 
+    /** Whether no quality was ever picked: then the account decides it. */
+    internal val qualityNeverPicked: Boolean get() = picked.neverPicked
+
+    /** Whether the signed-in account is known to have Premium; not saved. */
+    internal fun setPremium(has: Boolean) = picked.premium(has)
+
     fun setQuality(q: Quality) {
-        _quality.value = q
+        picked.pick(q)
         scope.launch { prefs.edit { putInt(QUALITY, q.ordinal) } }
     }
 
@@ -407,6 +428,7 @@ class PlaybackPrefs(context: Context) {
         const val DOWNLOAD_LIKED = "downloadLiked"
         const val FADE_PAUSE = "fadeWhenPausing"
         const val RESUME_ON_OPEN = "resumeOnOpen"
+        const val STOP_WHEN_CLOSED = "stopWhenClosed"
         const val PICK_UP_QUEUE = "pickUpQueue"
         const val SKIP_ON_DISLIKE = "skipOnDislike"
         const val YOUTUBE_LINKS = "youtubeLinks"

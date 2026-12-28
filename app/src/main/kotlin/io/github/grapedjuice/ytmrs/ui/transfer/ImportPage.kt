@@ -45,6 +45,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import io.github.grapedjuice.ytmrs.R
+import io.github.grapedjuice.ytmrs.SignInActivity
+import io.github.grapedjuice.ytmrs.SignInSite
 import io.github.grapedjuice.ytmrs.player.transfer.ImportProblem
 import io.github.grapedjuice.ytmrs.player.transfer.ImportState
 import io.github.grapedjuice.ytmrs.player.transfer.ImportStep
@@ -52,6 +54,7 @@ import io.github.grapedjuice.ytmrs.player.transfer.ImportTo
 import io.github.grapedjuice.ytmrs.player.transfer.Importer
 import io.github.grapedjuice.ytmrs.player.transfer.ListInfo
 import io.github.grapedjuice.ytmrs.player.transfer.SpotifyPlaylist
+import io.github.grapedjuice.ytmrs.player.transfer.SpotifySignIn
 import io.github.grapedjuice.ytmrs.player.transfer.WantedSong
 import io.github.grapedjuice.ytmrs.ui.AccountState
 import io.github.grapedjuice.ytmrs.ui.AppModel
@@ -93,12 +96,16 @@ import java.io.IOException
 @Composable
 internal fun ImportPage(model: AppModel) {
     val ui = LocalUi.current
-    val app = LocalContext.current.applicationContext
+    val context = LocalContext.current
+    val app = context.applicationContext
     val importer = model.importer
     val s = importer.state.collectAsState().value
     val account by model.account.state.collectAsState()
     val signedIn = account is AccountState.SignedIn
+    val spotify by model.spotify.state.collectAsState()
+    val signInToSpotify = { context.startActivity(SignInActivity.intent(context, SignInSite.Spotify)) }
     LaunchedEffect(Unit) {
+        model.spotify.load()
         model.services.accountLoaded.await()
         importer.load()
     }
@@ -120,19 +127,25 @@ internal fun ImportPage(model: AppModel) {
         LazyColumn(state = list, modifier = Modifier.underGlass().fillMaxSize(), contentPadding = pageEndPadding()) {
             item(key = "title") { PageTitle(title, Modifier.padding(top = statusTop() + 60.dp, bottom = 6.dp)) }
             when (s.step) {
-                ImportStep.None -> item(key = "start") { Start(ui, importer, s.problem) { pick(ui, open, arrayOf("*/*")) } }
-                ImportStep.Reading -> item(key = "reading") {
-                    Column {
-                        // Its playlists to pick from, as they will stand here.
-                        Skeleton {
-                            TitleBone(Modifier.padding(top = 6.dp, bottom = 4.dp))
-                            repeat(4) { i -> LineBones(i, Modifier.padding(horizontal = 16.dp, vertical = 13.dp)) }
-                        }
-                        Words(stringResource(R.string.import_reading))
-                        Buttons { SheetButton(stringResource(R.string.cancel), filled = false, enabled = true) { importer.drop() } }
-                    }
+                ImportStep.None -> item(key = "start") {
+                    Start(
+                        spotify, s.problem, signInToSpotify, openFile = { pick(ui, open, arrayOf("*/*")) },
+                        readYours = { importer.readLibrary() },
+                        askLink = {
+                            ui.askName(NameAsk(ui.string(R.string.import_link_title), "", ui.string(R.string.import_link_read), R.string.import_link_hint) { link ->
+                                if (SpotifyPlaylist.isLink(link)) importer.readLink(link) else ui.toast(ui.string(R.string.import_error_not_a_link))
+                            })
+                        },
+                        signOut = {
+                            model.spotify.signOut()
+                            ui.toast(ui.string(R.string.toast_signed_out))
+                        },
+                        code = s.code,
+                    )
                 }
-                ImportStep.Choosing -> choosing(ui, importer, s, signedIn)
+                ImportStep.Reading -> item(key = "reading") { ReadingStep(s) { importer.drop() } }
+                ImportStep.Picking -> picking(importer, s, signInToSpotify)
+                ImportStep.Choosing -> choosing(importer, s, signedIn)
                 ImportStep.Searching, ImportStep.Checking, ImportStep.Saving -> item(key = "work") { Work(ui, importer, s) }
                 ImportStep.Review -> review(ui, importer, s)
                 ImportStep.Done -> done(ui, importer, s)
@@ -146,23 +159,96 @@ internal fun ImportPage(model: AppModel) {
 
 /** Where the playlists come from; and why the last try did not work. */
 @Composable
-private fun Start(ui: Ui, importer: Importer, problem: ImportProblem?, openFile: () -> Unit) {
+internal fun Start(
+    spotify: SpotifySignIn.State, problem: ImportProblem?, signIn: () -> Unit, openFile: () -> Unit,
+    readYours: () -> Unit, askLink: () -> Unit, signOut: () -> Unit, code: String? = null,
+) {
     Column {
-        if (problem != null) Words(stringResource(problemText(problem)), strong = true)
-        Group(stringResource(R.string.playlists)) {
-            NavRow(Icons.Drive, stringResource(R.string.import_from_file), stringResource(R.string.import_from_file_detail), onClick = openFile)
-            Divider()
-            NavRow(Icons.Link, stringResource(R.string.import_from_spotify), stringResource(R.string.import_from_spotify_detail)) {
-                ui.askName(NameAsk(ui.string(R.string.import_link_title), "", ui.string(R.string.import_link_read), R.string.import_link_hint) { link ->
-                    if (SpotifyPlaylist.isLink(link)) importer.readLink(link) else ui.toast(ui.string(R.string.import_error_not_a_link))
-                })
+        if (problem != null) Words(problemWords(problem, code), strong = true)
+        Group(stringResource(R.string.import_spotify)) {
+            when {
+                // Spotify can want a new sign-in while the old one is still kept.
+                problem == ImportProblem.SpotifySignedOut || spotify == SpotifySignIn.State.SignedOut ->
+                    NavRow(Icons.LogIn, stringResource(R.string.import_spotify_sign_in), stringResource(R.string.import_spotify_sign_in_detail), onClick = signIn)
+                // As high as the row that comes in its place.
+                spotify == SpotifySignIn.State.Loading -> Skeleton(Modifier.heightIn(min = 56.dp)) { LineBones(0, Modifier.padding(start = 60.dp, end = 12.dp, top = 13.dp, bottom = 13.dp)) }
+                else -> NavRow(Icons.ListMusic, stringResource(R.string.import_spotify_yours), stringResource(R.string.import_spotify_yours_detail), onClick = readYours)
             }
+            Divider()
+            NavRow(Icons.Link, stringResource(R.string.import_from_spotify), stringResource(R.string.import_from_spotify_detail), onClick = askLink)
+            if (spotify == SpotifySignIn.State.SignedIn) {
+                Divider()
+                NavRow(Icons.LogOut, stringResource(R.string.import_spotify_sign_out), stringResource(R.string.sign_out_detail), chevron = false, onClick = signOut)
+            }
+        }
+        Group(stringResource(R.string.import_files)) {
+            NavRow(Icons.Drive, stringResource(R.string.import_from_file), stringResource(R.string.import_from_file_detail), onClick = openFile)
         }
         Note(stringResource(R.string.import_files_note))
     }
 }
 
-private fun LazyListScope.choosing(ui: Ui, importer: Importer, s: ImportState, signedIn: Boolean) {
+/** The source being read: its playlists as bones until it is known how many there are. */
+@Composable
+internal fun ReadingStep(s: ImportState, onCancel: () -> Unit) {
+    Column {
+        if (s.total > 0) {
+            Progress(stringResource(R.string.import_reading_spotify), s.done, s.total)
+        } else {
+            // Its playlists to pick from, as they will stand here.
+            Skeleton {
+                TitleBone(Modifier.padding(top = 6.dp, bottom = 4.dp))
+                repeat(4) { i -> LineBones(i, Modifier.padding(horizontal = 16.dp, vertical = 13.dp)) }
+            }
+            Words(stringResource(R.string.import_reading))
+        }
+        Buttons { SheetButton(stringResource(R.string.cancel), filled = false, enabled = true, onClick = onCancel) }
+    }
+}
+
+/** The listener's own playlists on Spotify, to pick the ones to read. */
+internal fun LazyListScope.picking(importer: Importer, s: ImportState, signIn: () -> Unit) {
+    val problem = s.problem
+    val again = if (problem == ImportProblem.SpotifySignedOut) signIn else null
+    val any = s.picks.any { it.on }
+    item(key = "pick") {
+        Column {
+            if (problem != null) Words(problemWords(problem, s.code), strong = true)
+            SectionTitle(stringResource(R.string.import_pick), Modifier.padding(top = 6.dp, bottom = 4.dp), size = 18.sp)
+            val who = s.who
+            if (!who.isNullOrEmpty()) Words(stringResource(R.string.import_spotify_as, who))
+            // At the end of a long list too, but nobody has to go there for them.
+            if (again != null || s.picks.size > SCREENFUL) PickButtons(importer, any, again)
+            if (s.picks.isEmpty()) {
+                Words(stringResource(R.string.import_pick_empty))
+            } else {
+                val every = s.picks.all { it.on }
+                Buttons { SheetButton(stringResource(if (every) R.string.import_pick_none else R.string.import_pick_all), filled = false, enabled = true) { importer.pickAll(!every) } }
+            }
+        }
+    }
+    items(s.picks.size, key = { "p:${s.picks[it].list.id}" }) { i ->
+        val l = s.picks[i].list
+        val count = l.songs?.let { pluralString(R.plurals.songs_count, it, it) }
+        ListRow(l.name, listOfNotNull(count, l.owner?.ifEmpty { null }).joinToString(" · "), s.picks[i].on) { importer.pick(l.id) }
+    }
+    item(key = "picked") { Column(Modifier.padding(top = 14.dp)) { PickButtons(importer, any, again) } }
+}
+
+/** Out of the picking, or on with it; [again] signs in once more when Spotify wants that first. */
+@Composable
+private fun PickButtons(importer: Importer, any: Boolean, again: (() -> Unit)?) {
+    Buttons {
+        SheetButton(stringResource(R.string.cancel), filled = false, enabled = true) { importer.drop() }
+        if (again != null) {
+            SheetButton(stringResource(R.string.import_spotify_sign_in_again), filled = true, enabled = true, onClick = again)
+        } else {
+            SheetButton(stringResource(R.string.import_go_on), filled = true, enabled = any) { importer.readPicks() }
+        }
+    }
+}
+
+internal fun LazyListScope.choosing(importer: Importer, s: ImportState, signedIn: Boolean) {
     item(key = "lists") { SectionTitle(stringResource(R.string.import_choose), Modifier.padding(top = 6.dp, bottom = 4.dp), size = 18.sp) }
     items(s.lists.size, key = { "l$it" }) { i ->
         val l = s.lists[i]
@@ -190,7 +276,7 @@ private fun LazyListScope.choosing(ui: Ui, importer: Importer, s: ImportState, s
     }
 }
 
-/** A playlist to import or not: the whole row ticks it. */
+/** A playlist to import or not: the whole row ticks it. With no [detail] it is the name alone. */
 @Composable
 private fun ListRow(name: String, detail: String, on: Boolean, onChange: () -> Unit) {
     Row(
@@ -199,7 +285,7 @@ private fun ListRow(name: String, detail: String, on: Boolean, onChange: () -> U
     ) {
         Column(Modifier.weight(1f)) {
             Text(name, color = Ytm.text, style = tight(15.sp, FontWeight.SemiBold), maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(detail, color = Ytm.dim, fontSize = 12.5.sp)
+            if (detail.isNotEmpty()) Text(detail, color = Ytm.dim, fontSize = 12.5.sp)
         }
         Spacer(Modifier.width(12.dp))
         PickMark(on)
@@ -211,6 +297,8 @@ private fun ListRow(name: String, detail: String, on: Boolean, onChange: () -> U
 private fun Unread(s: ImportState) {
     if (s.unread == SpotifyPlaylist.UNKNOWN) Words(stringResource(R.string.import_unread), strong = true)
     if (s.unread > 0) Words(stringResource(R.string.import_unread_some, pluralString(R.plurals.songs_count, s.unread, s.unread)), strong = true)
+    if (s.missed > 0) Words(pluralString(R.plurals.import_missed, s.missed, number(s.missed)), strong = true)
+    if (s.others > 0) Words(pluralString(R.plurals.import_others, s.others, number(s.others)))
     if (s.skipped > 0) Words(pluralString(R.plurals.import_skipped, s.skipped, number(s.skipped)))
 }
 
@@ -225,7 +313,7 @@ private fun Work(ui: Ui, importer: Importer, s: ImportState) {
             else -> R.string.import_searching
         }
         Progress(stringResource(what), s.done, s.total)
-        if (!s.running) Words(stringResource(if (problem != null) problemText(problem) else R.string.import_stopped), strong = problem != null)
+        if (!s.running) Words(if (problem != null) problemWords(problem, s.code) else stringResource(R.string.import_stopped), strong = problem != null)
         Buttons {
             SheetButton(stringResource(R.string.import_drop), filled = false, enabled = true) { askToDrop(ui, importer) }
             if (s.running) {
@@ -318,6 +406,9 @@ private fun LazyListScope.songs(left: List<WantedSong>) {
 
 private fun askToDrop(ui: Ui, importer: Importer) =
     ui.ask(ConfirmAsk(ui.string(R.string.import_drop_title), ui.string(R.string.import_drop_body), ui.string(R.string.import_drop)) { importer.drop() })
+
+/** More playlists than this don't fit on a phone's screen at once. */
+private const val SCREENFUL = 8
 
 /** About how long looking for [songs] takes: a search or so each, a little apart. */
 private fun minutes(songs: Int): Int = ((songs + 119) / 120).coerceAtLeast(1)

@@ -41,6 +41,14 @@
         <receiver
             android:name=".CancelDownloads"
             android:exported="false" />
+        <!-- Songs being uploaded to the account keep going in the background. -->
+        <service
+            android:name=".UploadsService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+        <receiver
+            android:name=".CancelUploads"
+            android:exported="false" />
         <!-- The daily check for updates, and the download it leads to. -->
         <service
             android:name=".UpdateJob"

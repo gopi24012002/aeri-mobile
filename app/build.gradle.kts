@@ -4,6 +4,8 @@ import java.util.Properties
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
+    // Records and compares the screenshot tests' pictures.
+    alias(libs.plugins.roborazzi)
 }
 
 // The phone app's own version, apart from the desktop app's.
@@ -171,6 +173,25 @@ android {
         localeFilters += "en"
     }
 
+    testOptions {
+        unitTests {
+            // The screen tests draw with the app's own strings, fonts and drawables.
+            isIncludeAndroidResources = true
+            // Robolectric reaches into these on Java 17 and later.
+            all {
+                it.jvmArgs(
+                    "--add-opens=java.base/java.lang=ALL-UNNAMED",
+                    "--add-opens=java.base/java.util=ALL-UNNAMED",
+                    "--add-opens=java.base/java.io=ALL-UNNAMED",
+                    "--add-opens=java.base/java.net=ALL-UNNAMED",
+                    "--add-opens=java.base/java.security=ALL-UNNAMED",
+                    "--add-opens=java.base/java.text=ALL-UNNAMED",
+                    "--add-opens=java.base/jdk.internal.access=ALL-UNNAMED",
+                )
+            }
+        }
+    }
+
     packaging {
         // Native libraries go in compressed (QuickJS: about 780 KB, 380 KB packed) and are
         // unpacked at install, which costs the APK less than storing them page-aligned.
@@ -199,4 +220,11 @@ dependencies {
     implementation(libs.backdrop)
 
     testImplementation(libs.junit)
+    // Screen tests without a phone: Robolectric runs them, Roborazzi takes the pictures.
+    testImplementation(libs.compose.ui.test.junit4)
+    testImplementation(libs.robolectric)
+    testImplementation(libs.roborazzi)
+    testImplementation(libs.roborazzi.compose)
+    // The empty activity the tests draw in: debug builds only.
+    debugImplementation(libs.compose.ui.test.manifest)
 }

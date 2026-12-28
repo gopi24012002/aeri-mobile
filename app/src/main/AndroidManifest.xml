@@ -93,7 +93,7 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
-        <!-- Google's sign-in page; it keeps its WebView through rotation and the keyboard. -->
+        <!-- Google's sign-in page, or Spotify's; it keeps its WebView through rotation and the keyboard. -->
         <activity
             android:name=".SignInActivity"
             android:exported="false"

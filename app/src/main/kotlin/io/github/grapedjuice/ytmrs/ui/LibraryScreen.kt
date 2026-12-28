@@ -1,5 +1,7 @@
 package io.github.grapedjuice.ytmrs.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -40,6 +42,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -209,6 +212,11 @@ private fun BoxScope.Library(model: AppModel, state: PlayerState, list: LazyList
     val online by model.services.online.collectAsState()
     val downloaded by ui.offline.index.entries.collectAsState()
     val uploads by lib.uploads.collectAsState()
+    // The progress is read where it is drawn; here only what comes and goes.
+    val uploading = lib.uploader.state.collectAsState()
+    val arrivals = lib.arrivals.collectAsState()
+    val uploadRows by remember { derivedStateOf { UploadRows(uploading.value, arrivals.value) } }
+    val songFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { ui.upload(it) }
     // Opened on a chip from outside (the app icon's shortcut).
     LaunchedEffect(Unit) {
         model.libraryChip.collect { c ->
@@ -229,7 +237,31 @@ private fun BoxScope.Library(model: AppModel, state: PlayerState, list: LazyList
     // Again after the library was cleared for another account.
     LaunchedEffect(chip, remote.podcasts) { if (chip == LibChip.Podcasts && remote.podcasts is Load.Loading) lib.loadPodcasts() }
 
-    val likedLoad: Load<List<Track>> = if (signedIn) remote.liked else Load.Ready(localLiked)
+    // What isn't loaded and can't be, with no network, shows the downloads instead. A loaded part stays.
+    val kept = rememberOnDownloads()
+    val likedIds by ui.offline.likedIds.ids.collectAsState()
+    val phonePlaylists = localPlaylists.isNotEmpty()
+    val shown = remember(remote, uploads, signedIn, online, localLiked, kept, likedIds, phonePlaylists) {
+        shownLibrary(remote, uploads, signedIn, online, localLiked, kept, likedIds, phonePlaylists)
+    }
+    val likedLoad = shown.liked
+    val playlistsLoad = shown.playlists
+    val albumsLoad = shown.albums
+    val artistsLoad = shown.artists
+    val podcastsLoad = shown.podcasts
+    val uploadsLoad = shown.uploads
+    // The chip shows downloads, and whether there are any of its kind.
+    val downloadsShown = chip in shown.off
+    val noneKept = chip in shown.none
+    val retry: () -> Unit = {
+        when (chip) {
+            LibChip.Podcasts -> lib.loadPodcasts(again = true)
+            LibChip.Uploads -> lib.loadUploads(again = true)
+            else -> lib.loadRemote()
+        }
+    }
+    // Offline with none of them: say so, with the way to try again.
+    val nothingKept: @Composable () -> Unit = { NothingKept(retry.takeIf { signedIn }) }
     val likedCount = (likedLoad as? Load.Ready)?.value?.size
     val counts by model.services.history.counts.collectAsState()
     // Plays are this phone's own, signed in or not.
@@ -238,11 +270,11 @@ private fun BoxScope.Library(model: AppModel, state: PlayerState, list: LazyList
     fun matches(vararg s: String?) = q.isEmpty() || s.any { it?.contains(q, ignoreCase = true) == true }
 
     // A chip of songs: all of them in its order, then the ones found.
-    val chipSongs = remember(chip, likedLoad, downloaded, uploads, content, sort, plays) {
+    val chipSongs = remember(chip, likedLoad, downloaded, uploadsLoad, content, sort, plays) {
         when (chip) {
             LibChip.Songs -> (likedLoad as? Load.Ready)?.value.orEmpty()
             LibChip.Downloaded -> downloaded.map { it.track }
-            LibChip.Uploads -> (uploads as? Load.Ready)?.value.orEmpty()
+            LibChip.Uploads -> (uploadsLoad as? Load.Ready)?.value.orEmpty()
             else -> emptyList<Track>()
         }
             // YouTube can list a song twice, and a list may not have a key twice.
@@ -259,16 +291,54 @@ private fun BoxScope.Library(model: AppModel, state: PlayerState, list: LazyList
     val ready = when (chip) {
         LibChip.Playlists, LibChip.Downloaded -> true
         LibChip.Songs -> likedLoad is Load.Ready
-        LibChip.Albums -> remote.albums is Load.Ready
-        LibChip.Artists -> remote.artists is Load.Ready
-        LibChip.Podcasts -> remote.podcasts is Load.Ready
-        LibChip.Uploads -> uploads is Load.Ready
+        LibChip.Albums -> albumsLoad is Load.Ready
+        LibChip.Artists -> artistsLoad is Load.Ready
+        LibChip.Podcasts -> podcastsLoad is Load.Ready
+        LibChip.Uploads -> uploadsLoad is Load.Ready
     }
     val cascade = rememberCascade(if (ready) chip else null)
-    // With no connection, the Library opens on what plays without one, unless the chip it was left on is loaded already.
-    LaunchedEffect(online) { if (!online && (chip == LibChip.Playlists || !ready)) instead = LibChip.Downloaded }
+    // With no connection and nothing to show on the chip it was left on, the Library opens on what plays without one.
+    // Once each time the network goes: a chip picked by hand after that stays.
+    var lookedOffline by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(online) {
+        if (online) {
+            lookedOffline = false
+            return@LaunchedEffect
+        }
+        if (lookedOffline) return@LaunchedEffect
+        // At a cold start who is signed in is still being read.
+        val signed = model.account.state.first { it != AccountState.Loading } is AccountState.SignedIn
+        ui.offline.index.loaded()
+        ui.offline.lists.loaded()
+        ui.offline.likedIds.loaded()
+        lib.playlists.loaded.await()
+        lib.local.loaded.await()
+        val there = OnDownloads(ui.offline.index.entries.value, ui.offline.lists.entries.value)
+        val nothing = nothingToShow(
+            LibView.shown(instead ?: lib.view.view.value.chip, signed, model.contentPrefs.podcasts.value),
+            signed, lib.remote.value, lib.uploads.value, there,
+            ui.offline.likedIds.ids.value,
+            phonePlaylists = lib.playlists.all.value.isNotEmpty(),
+            localLiked = lib.local.likedTracks.value.map { it.id },
+        )
+        if (nothing) instead = LibChip.Downloaded
+        lookedOffline = true
+    }
+    // A part that failed for want of a network is asked for again as its chip is opened with one.
+    LaunchedEffect(chip) {
+        val part = when (chip) {
+            LibChip.Playlists -> remote.playlists
+            LibChip.Songs -> remote.liked
+            LibChip.Albums -> remote.albums
+            LibChip.Artists -> remote.artists
+            LibChip.Podcasts -> remote.podcasts
+            LibChip.Uploads -> uploads
+            LibChip.Downloaded -> null
+        }
+        if (online && (part as? Load.Failed)?.message == R.string.error_offline) lib.retryFailed()
+    }
     // The account's playlists come in under Liked songs and History, which are always there.
-    val playlistsIn = rememberArrival(!signedIn || remote.playlists is Load.Ready)
+    val playlistsIn = rememberArrival(!signedIn || playlistsLoad is Load.Ready)
     // "Find in library" found nothing: its one way on is to look at everything again.
     val notFound: @Composable () -> Unit = { NothingFound(stringResource(R.string.nothing_found)) { find.clearText() } }
     val phone = remember(downloaded) { ListsOnPhone(downloaded) }
@@ -311,6 +381,10 @@ private fun BoxScope.Library(model: AppModel, state: PlayerState, list: LazyList
                             val said = stringResource(R.string.import_playlists)
                             HeadPill(Icons.PlaylistAdd, stringResource(R.string.import_short), Modifier.semantics { contentDescription = said; role = Role.Button }) { ui.go(Route.Import) }
                         }
+                        if (chip == LibChip.Uploads) {
+                            val said = stringResource(R.string.upload_songs)
+                            HeadPill(Icons.Upload, stringResource(R.string.upload_short), Modifier.semantics { contentDescription = said; role = Role.Button }) { ui.pickUploads { songFiles.launch(SONG_FILES) } }
+                        }
                     }
                     if (!chip.songs) {
                         IconButton(if (grid) Icons.ListIcon else Icons.Grid, stringResource(R.string.grid_or_list), { lib.view.setGrid(!grid) }, iconSize = 20.dp)
@@ -319,7 +393,10 @@ private fun BoxScope.Library(model: AppModel, state: PlayerState, list: LazyList
                     }
                 }
                 Spacer(Modifier.height(6.dp))
-                if (!online) OfflineNotice()
+                // With no network and only the phone's playlists to list, those are not "your downloads".
+                val phoneOnly = downloadsShown && !online && chip == LibChip.Playlists && kept.playlists.isEmpty() &&
+                    kept.liked(if (signedIn) likedIds else localLiked.map { it.id }).isEmpty()
+                OfflineStatus(downloadsShown && !phoneOnly, noneKept, online, retry)
                 FindBox(find, R.string.find_in_library, Modifier.padding(start = 16.dp, end = 16.dp, bottom = 10.dp).fillMaxWidth())
             }
         }
@@ -367,13 +444,13 @@ private fun BoxScope.Library(model: AppModel, state: PlayerState, list: LazyList
                             ) { ui.go(Route.History) },
                         )
                     }
-                    if (signedIn) {
-                        val cards = (remote.playlists as? Load.Ready)?.value.orEmpty().filter { matches(it.title, it.detail) }
+                    if (signedIn || LibChip.Playlists in shown.off) {
+                        val cards = (playlistsLoad as? Load.Ready)?.value.orEmpty().filter { matches(it.title, it.detail) }
                         // "Liked Music" is the card above.
                         addAll(sorted(cards.filter { (it.target as? io.github.grapedjuice.ytmrs.innertube.Target.Playlist)?.id != "LM" }, sort, plays).map { cardItem(it, ui, phone.card(it), late = true) })
                     }
                     // Signed in, the phone has some too: from before, or imported to it. They come after the account's.
-                    if (!signedIn || remote.playlists is Load.Ready) {
+                    if (!signedIn || playlistsLoad is Load.Ready) {
                         val ps = localPlaylists.filter { p -> matches(p.name) || p.tracks.any { matches(it.title, it.artistLine) } }
                         val ordered = plays.order(ps.sortedByDescending { it.created }, sort, { it.name }, { p -> plays.plays(p.tracks.map { it.id }) }, { p -> plays.last(p.tracks.map { it.id }) })
                         addAll(
@@ -391,19 +468,20 @@ private fun BoxScope.Library(model: AppModel, state: PlayerState, list: LazyList
                 // Liked songs first, as pinned; New playlist after the lists.
                 names.set(items, grid)
                 libItems(items, grid, cascade, playlistsIn)
-                if (signedIn) loadState(remote.playlists, grid = grid) { lib.loadRemote() }
-                if (items.isEmpty() && (!signedIn || remote.playlists is Load.Ready)) {
+                if (signedIn) loadState(playlistsLoad, grid = grid) { lib.loadRemote() }
+                if (items.isEmpty() && (!signedIn || playlistsLoad is Load.Ready)) {
                     item(key = "none") { notFound() }
                 } else if (!grid) {
                     item(key = "new") { NewPlaylistRow { ui.newPlaylist(null) } }
                 }
+                if (noneKept && q.isEmpty()) item(key = "offline-none") { nothingKept() }
             }
             LibChip.Songs -> {
                 items(songs.size, key = { "s-" + songs[it].id }, contentType = { "song" }) { i ->
                     val t = songs[i]
                     Box(Modifier.cascade(cascade, i)) { Glow(glow, i); SongRow(t, t.id == state.mediaId, onClick = { ui.player.play(songs, i, source) }, pick = pick(t), onSelect = { picks.start(t.id) }) }
                 }
-                if (songs.isEmpty() && likedLoad is Load.Ready) item(key = "none") { if (q.isEmpty()) NoSongs(Icons.Heart, stringResource(R.string.no_liked_yet), stringResource(R.string.no_liked_songs)) else notFound() }
+                if (songs.isEmpty() && likedLoad is Load.Ready) item(key = "none") { if (noneKept) nothingKept() else if (q.isEmpty()) NoSongs(Icons.Heart, stringResource(R.string.no_liked_yet), stringResource(R.string.no_liked_songs)) else notFound() }
                 loadState(likedLoad, songs = true) { lib.loadRemote() }
             }
             LibChip.Downloaded -> {
@@ -420,37 +498,41 @@ private fun BoxScope.Library(model: AppModel, state: PlayerState, list: LazyList
                 if (songs.isEmpty()) item(key = "none") { if (q.isEmpty() || downloaded.isEmpty()) NoSongs(Icons.Download, stringResource(R.string.no_downloads_yet), stringResource(R.string.no_downloads)) else notFound() }
             }
             LibChip.Uploads -> {
-                val load = uploads ?: Load.Loading
+                val load = uploadsLoad ?: Load.Loading
+                names.first += uploadRows.size
+                uploadRows.addTo(this, lib, uploading)
                 items(songs.size, key = { "u-" + songs[it].id }, contentType = { "song" }) { i ->
                     val t = songs[i]
                     Box(Modifier.cascade(cascade, i)) { Glow(glow, i); SongRow(t, t.id == state.mediaId, onClick = { ui.player.play(songs, i, source) }, pick = pick(t), onSelect = { picks.start(t.id) }) }
                 }
-                if (songs.isEmpty() && load is Load.Ready) item(key = "none") { if (q.isEmpty()) EmptyPage(Icons.Upload, stringResource(R.string.no_uploads_yet), stringResource(R.string.no_uploads), action = stringResource(R.string.check_again)) { lib.loadUploads(again = true) } else notFound() }
+                // With songs on their way or being processed it isn't empty.
+                val coming = uploadRows.busy || uploadRows.arriving > 0
+                if (songs.isEmpty() && load is Load.Ready && !(coming && q.isEmpty())) item(key = "none") { if (noneKept) nothingKept() else if (q.isEmpty()) EmptyPage(Icons.Upload, stringResource(R.string.no_uploads_yet), stringResource(R.string.no_uploads), action = stringResource(R.string.check_again)) { lib.loadUploads(again = true) } else notFound() }
                 loadState(load, songs = true) { lib.loadUploads(again = true) }
             }
             LibChip.Albums -> {
-                val cards = sorted((remote.albums as? Load.Ready)?.value.orEmpty().filter { matches(it.title, it.detail) }, sort, plays)
+                val cards = sorted((albumsLoad as? Load.Ready)?.value.orEmpty().filter { matches(it.title, it.detail) }, sort, plays)
                 val items = cards.map { cardItem(it, ui, phone.card(it)) }
                 names.set(items, grid)
                 libItems(items, grid, cascade)
-                if (cards.isEmpty() && remote.albums is Load.Ready) item(key = "none") { if (q.isEmpty()) NoSongs(Icons.Disc, stringResource(R.string.no_albums_yet), stringResource(R.string.no_albums), R.string.find_albums) else notFound() }
-                loadState(remote.albums, grid = grid) { lib.loadRemote() }
+                if (cards.isEmpty() && albumsLoad is Load.Ready) item(key = "none") { if (noneKept) nothingKept() else if (q.isEmpty()) NoSongs(Icons.Disc, stringResource(R.string.no_albums_yet), stringResource(R.string.no_albums), R.string.find_albums) else notFound() }
+                loadState(albumsLoad, grid = grid) { lib.loadRemote() }
             }
             LibChip.Artists -> {
-                val cards = sorted((remote.artists as? Load.Ready)?.value.orEmpty().filter { matches(it.title) }, sort, plays)
+                val cards = sorted((artistsLoad as? Load.Ready)?.value.orEmpty().filter { matches(it.title) }, sort, plays)
                 val items = cards.map { cardItem(it, ui) }
                 names.set(items, grid)
                 libItems(items, grid, cascade)
-                if (cards.isEmpty() && remote.artists is Load.Ready) item(key = "none") { if (q.isEmpty()) NoSongs(Icons.User, stringResource(R.string.no_artists_yet), stringResource(R.string.no_artists), R.string.find_artists) else notFound() }
-                loadState(remote.artists, grid = grid, round = true) { lib.loadRemote() }
+                if (cards.isEmpty() && artistsLoad is Load.Ready) item(key = "none") { if (noneKept) nothingKept() else if (q.isEmpty()) NoSongs(Icons.User, stringResource(R.string.no_artists_yet), stringResource(R.string.no_artists), R.string.find_artists) else notFound() }
+                loadState(artistsLoad, grid = grid, round = true) { lib.loadRemote() }
             }
             LibChip.Podcasts -> {
-                val cards = sorted((remote.podcasts as? Load.Ready)?.value.orEmpty().filter { matches(it.title, it.detail) }, sort, plays)
+                val cards = sorted((podcastsLoad as? Load.Ready)?.value.orEmpty().filter { matches(it.title, it.detail) }, sort, plays)
                 val items = cards.map { cardItem(it, ui, phone.card(it)) }
                 names.set(items, grid)
                 libItems(items, grid, cascade)
-                if (cards.isEmpty() && remote.podcasts is Load.Ready) item(key = "none") { if (q.isEmpty()) NoSongs(Icons.Mic, stringResource(R.string.no_podcasts_yet), stringResource(R.string.no_podcasts), R.string.find_podcasts) else notFound() }
-                loadState(remote.podcasts, grid = grid) { lib.loadPodcasts(again = true) }
+                if (cards.isEmpty() && podcastsLoad is Load.Ready) item(key = "none") { if (noneKept) nothingKept() else if (q.isEmpty()) NoSongs(Icons.Mic, stringResource(R.string.no_podcasts_yet), stringResource(R.string.no_podcasts), R.string.find_podcasts) else notFound() }
+                loadState(podcastsLoad, grid = grid) { lib.loadPodcasts(again = true) }
             }
         }
     }
@@ -459,8 +541,12 @@ private fun BoxScope.Library(model: AppModel, state: PlayerState, list: LazyList
         letter = if (sort == LibSort.Name) ({ i -> names.at(i)?.let { Flight.letter(it) } }) else null,
     )
     DockFade()
-    // In a chip of songs, whose rows start after the title (and Downloaded's own head).
-    val firstSong = if (chip == LibChip.Downloaded && downloaded.isNotEmpty()) 2 else 1
+    // In a chip of songs, whose rows start after the title (and Downloaded's own head, or what is being uploaded).
+    val firstSong = when {
+        chip == LibChip.Downloaded && downloaded.isNotEmpty() -> 2
+        chip == LibChip.Uploads -> 1 + uploadRows.size
+        else -> 1
+    }
     val playingRow = remember(songs, state.mediaId) { songs.indexOfFirst { it.id == state.mediaId } }
     GoToPlaying(
         list, firstSong until firstSong + songs.size, if (chip.songs) playingRow else -1, playingRow, glow, statusTop(),
@@ -471,14 +557,15 @@ private fun BoxScope.Library(model: AppModel, state: PlayerState, list: LazyList
         picks, here = ui.nav.top.route is Route.Root && ui.nav.tab == Tab.Library, picked, remember(songs) { songs.map { it.id } }, source,
         download = chip != LibChip.Downloaded,
         remove = when (chip) {
-            LibChip.Songs -> ({ l -> ui.unlikeAll(l) })
+            // Unliking needs the account: not on the downloads.
+            LibChip.Songs -> if (downloadsShown) null else ({ l -> ui.unlikeAll(l) })
             LibChip.Downloaded -> ({ l -> ui.removeDownloads(l.map { it.id }, ui.plural(R.plurals.remove_n_downloads_body, l.size, l.size)) })
             else -> null
         },
     )
 }
 
-/** A pill over the list: the order, Import. */
+/** A pill over the list: the order, Import, Upload. */
 @Composable
 private fun HeadPill(icon: ImageVector, label: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
     // Drawn 34 tall, taps land in 48; the press shows on the drawn pill.
@@ -846,7 +933,18 @@ fun LikedPage(entry: Entry, model: AppModel) {
     val signedIn = account is AccountState.SignedIn
     val local by lib.local.likedTracks.collectAsState()
     val remote by lib.remote.collectAsState()
-    val load: Load<List<Track>> = if (signedIn) remote.liked else Load.Ready(local)
+    // With no network and the list not loaded: the liked songs that are on the phone.
+    val online by model.services.online.collectAsState()
+    val kept = rememberOnDownloads()
+    val likedIds by ui.offline.likedIds.ids.collectAsState()
+    val off = signedIn && offlinePart(remote.liked, online)
+    val down = remember(kept, likedIds, off) { if (off) kept.liked(likedIds) else emptyList() }
+    ReloadWhenBack(signedIn && remote.liked is Load.Failed) { lib.retryFailed() }
+    val load: Load<List<Track>> = when {
+        !signedIn -> Load.Ready(local)
+        down.isNotEmpty() -> Load.Ready(down)
+        else -> remote.liked
+    }
     val tracks = (load as? Load.Ready)?.value
     val title = stringResource(R.string.liked_songs)
     val meta = tracks?.let { listOf(stringResource(R.string.auto_playlist), pluralString(R.plurals.songs_count, it.size, it.size)).joinToString(" · ") }.orEmpty()
@@ -860,11 +958,13 @@ fun LikedPage(entry: Entry, model: AppModel) {
             shareUrl = null,
             art = { m -> LikedArt(m) },
             artTop = LikedTop,
-            editing = Editing(remove = { _, t -> ui.toggleLike(t) }, removeAll = { l -> ui.unlikeAll(l) }, move = null),
+            // Unliking needs the account: not on the downloads.
+            editing = if (down.isEmpty()) Editing(remove = { _, t -> ui.toggleLike(t) }, removeAll = { l -> ui.unlikeAll(l) }, move = null) else null,
             empty = stringResource(R.string.no_liked_songs),
             emptyTitle = stringResource(R.string.no_liked_yet),
             emptyIcon = Icons.Heart,
             download = Downloadable(if (signedIn) "LM" else null) { l },
+            downloadsOnly = down.isNotEmpty(),
         )
     }
     CollectionScreen(entry, title, emptyList(), c, load, hasMore = false, failedMore = false, busy = false, onMore = {}, onRetry = { lib.loadRemote() })

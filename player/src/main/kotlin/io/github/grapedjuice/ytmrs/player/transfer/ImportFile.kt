@@ -21,8 +21,11 @@ import kotlin.math.roundToInt
 /** A list of songs as a file or a page has it, in its order. [whole] is a music library, not a playlist somebody made. */
 data class WantedList(val name: String, val songs: List<WantedSong>, val whole: Boolean = false)
 
-/** What was read. [skipped] rows had no title; [unread] songs are in the list, but could not be had. */
-data class ReadLists(val lists: List<WantedList>, val skipped: Int = 0, val unread: Int = 0)
+/**
+ * What was read. [skipped] rows had no title; [unread] songs are in the list, but could not be had.
+ * [others] are podcasts and somebody's own files; [missed] playlists could not be read at all.
+ */
+data class ReadLists(val lists: List<WantedList>, val skipped: Int = 0, val unread: Int = 0, val others: Int = 0, val missed: Int = 0)
 
 /** Why an import stopped; the app has the words. */
 enum class ImportProblem {
@@ -65,9 +68,16 @@ enum class ImportProblem {
 
     /** YouTube Music would not make the playlist. */
     NotSaved,
+
+    /** Nobody is signed in to Spotify, or not any more. */
+    SpotifySignedOut,
+
+    /** Spotify turned the app down, though not because of the sign-in: too many requests, or it asks for something new. */
+    SpotifyRefused,
 }
 
-class ImportError(val problem: ImportProblem, cause: Throwable? = null) : IOException(problem.name, cause)
+/** [code] says which step was refused and how, for whoever is asked about it: only this app's own words, and numbers. */
+class ImportError(val problem: ImportProblem, cause: Throwable? = null, val code: String? = null) : IOException(listOfNotNull(problem.name, code).joinToString(" "), cause)
 
 /**
  * Reads the files people have when they leave a service. The tools that make them agree on little

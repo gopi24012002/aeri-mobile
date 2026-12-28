@@ -26,6 +26,9 @@ enum class ImportStep {
     /** The file or the page is being read. */
     Reading,
 
+    /** The listener picks which of their Spotify playlists to read. Never in the file. */
+    Picking,
+
     /** Read: which playlists, and where to, is the listener's to say. */
     Choosing,
     Searching,
@@ -71,7 +74,16 @@ class ImportList(val name: String, val songs: List<Int>, val whole: Boolean)
  * added as it happens: nothing is written again, and a line cut short costs one search. Not for
  * more than one thread at a time.
  */
-class ImportRun private constructor(private val file: File, val songs: List<WantedSong>, val lists: List<ImportList>, val skipped: Int, val unread: Int) {
+class ImportRun private constructor(
+    private val file: File,
+    val songs: List<WantedSong>,
+    val lists: List<ImportList>,
+    /** These four as in [ReadLists]. */
+    val skipped: Int,
+    val unread: Int,
+    val others: Int,
+    val missed: Int,
+) {
     private val answers = arrayOfNulls<Answer>(songs.size)
 
     /** The lists that are imported, by their places, and where to. */
@@ -194,11 +206,13 @@ class ImportRun private constructor(private val file: File, val songs: List<Want
         fun begin(file: File, read: ReadLists): ImportRun {
             val places = LinkedHashMap<WantedSong, Int>()
             val lists = read.lists.map { l -> ImportList(l.name, l.songs.map { s -> places.getOrPut(s) { places.size } }.distinct(), l.whole) }
-            val run = ImportRun(file, places.keys.toList(), lists, read.skipped, read.unread)
+            val run = ImportRun(file, places.keys.toList(), lists, read.skipped, read.unread, read.others, read.missed)
             val head = buildJsonObject {
                 put("version", VERSION)
                 put("skipped", run.skipped)
                 put("unread", run.unread)
+                put("others", run.others)
+                put("missed", run.missed)
                 put("songs", JsonArray(run.songs.map(::encode)))
                 put("lists", JsonArray(run.lists.map { l ->
                     buildJsonObject {
@@ -226,7 +240,8 @@ class ImportRun private constructor(private val file: File, val songs: List<Want
                         ImportList(l["name"].str.orEmpty(), l["songs"].items.mapNotNull { it.long?.toInt() }.filter { it in songs.indices }, l["whole"].bool == true)
                     }
                     if (songs.isEmpty() || lists.isEmpty()) return null
-                    val found = ImportRun(file, songs, lists, head["skipped"].long?.toInt() ?: 0, head["unread"].long?.toInt() ?: 0)
+                    fun count(name: String): Int = head[name].long?.toInt() ?: 0
+                    val found = ImportRun(file, songs, lists, count("skipped"), count("unread"), count("others"), count("missed"))
                     while (rest.hasNext()) found.take(TrackJson.read(rest.next()))
                     found
                 }

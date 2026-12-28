@@ -5,6 +5,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.res.stringResource
 import io.github.grapedjuice.ytmrs.R
 import io.github.grapedjuice.ytmrs.innertube.Track
 import io.github.grapedjuice.ytmrs.player.PlayingNowStore
@@ -14,6 +15,7 @@ import io.github.grapedjuice.ytmrs.player.transfer.ImportStep
 import io.github.grapedjuice.ytmrs.player.transfer.ImportTo
 import io.github.grapedjuice.ytmrs.player.transfer.Importer
 import io.github.grapedjuice.ytmrs.player.transfer.PlaylistMaker
+import io.github.grapedjuice.ytmrs.player.transfer.SpotifyAccount
 import io.github.grapedjuice.ytmrs.player.transfer.SpotifyPlaylist
 import io.github.grapedjuice.ytmrs.player.transfer.YtmSongSearch
 import io.github.grapedjuice.ytmrs.ui.AppModel
@@ -30,7 +32,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.NumberFormat
 
-/** The app's one [Importer]: YouTube Music's search, and the account's playlists and the phone's. */
+/** The app's one [Importer]: YouTube Music's search, the listener's Spotify, and the account's playlists and the phone's. */
 internal fun importerFor(context: Context, model: AppModel): Importer {
     val app = context.applicationContext
     val services = model.services
@@ -39,6 +41,7 @@ internal fun importerFor(context: Context, model: AppModel): Importer {
         file = { File(app.filesDir, "import.jsonl") },
         search = YtmSongSearch(services.api),
         spotify = { link -> withContext(Dispatchers.IO) { SpotifyPlaylist(services.http).read(link) } },
+        library = SpotifyAccount(services.http, services.spotify),
         maker = AppPlaylists(app, model),
         awake = combine(model.inFront, playing) { shown, plays -> shown || plays },
         scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1)),
@@ -85,12 +88,21 @@ internal fun ImportNotices(model: AppModel, ui: Ui) {
 private fun notice(ui: Ui, s: ImportState): String? {
     val problem = s.problem
     return when {
-        problem != null -> ui.string(R.string.toast_import_stopped, ui.string(problemText(problem)))
+        problem != null -> ui.string(R.string.toast_import_stopped, problemWords(problem, s.code) { id, args -> ui.string(id, *args) })
         s.step == ImportStep.Done -> ui.plural(R.plurals.toast_import_done, s.songs, number(s.found), number(s.songs))
         s.step == ImportStep.Review -> ui.plural(R.plurals.toast_import_check, s.doubtful.size, number(s.doubtful.size))
         else -> null
     }
 }
+
+/** What went wrong in words, and after them the [code] it came with, if any. [string] gets a text of the app's. */
+internal inline fun problemWords(p: ImportProblem, code: String?, string: (Int, Array<out Any>) -> String): String {
+    val words = string(problemText(p), emptyArray<Any>())
+    return if (code == null) words else string(R.string.import_error_code, arrayOf<Any>(words, code))
+}
+
+@Composable
+internal fun problemWords(p: ImportProblem, code: String?): String = problemWords(p, code) { id, args -> stringResource(id, *args) }
 
 internal fun problemText(p: ImportProblem): Int = when (p) {
     ImportProblem.Empty -> R.string.import_error_empty
@@ -105,6 +117,8 @@ internal fun problemText(p: ImportProblem): Int = when (p) {
     ImportProblem.NotPublic -> R.string.import_error_not_public
     ImportProblem.Offline -> R.string.import_error_offline
     ImportProblem.Refused -> R.string.import_error_refused
+    ImportProblem.SpotifySignedOut -> R.string.import_error_spotify_signed_out
+    ImportProblem.SpotifyRefused -> R.string.import_error_spotify_refused
     ImportProblem.Account -> R.string.import_error_account
     ImportProblem.NotSaved -> R.string.import_error_not_saved
 }

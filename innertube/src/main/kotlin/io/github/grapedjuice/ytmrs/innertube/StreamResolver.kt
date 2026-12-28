@@ -1,5 +1,6 @@
 package io.github.grapedjuice.ytmrs.innertube
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -111,8 +112,8 @@ class StreamResolver(
 
     @Volatile private var premium: PremiumCheck? = null
 
-    /** The account's Premium answer, kept for the session it was asked for; a failure is asked again after five minutes. */
-    private class PremiumCheck(val session: Pair<Int, String?>, val premium: Boolean?, val at: Long)
+    /** The account's Premium answer, kept for the account and channel it was asked for; a failure is asked again after five minutes. */
+    private class PremiumCheck(val who: Who, val premium: Boolean?, val at: Long)
 
     private val refusals = ConcurrentHashMap<String, Long>()
 
@@ -190,7 +191,7 @@ class StreamResolver(
      * it: null (standard quality) signed out, without Premium (a plain account's web files stop
      * after about 1 MiB), while the player script is not prepared yet (it is, in the background,
      * so the next song has it; with [prepare], it is waited for instead), for a song that player
-     * refused lately, or when it fails.
+     * refused lately, when it has nothing at 256 kbps, or when it fails.
      */
     private suspend fun high(videoId: String, asked: Want, prepare: Boolean = false): Resolved.File? {
         if (!asked.high) return null
@@ -203,7 +204,10 @@ class StreamResolver(
         if (refused(videoId, Source.WebMusicSignedIn) || !isPremium(session)) return null
         val client = SIGNED_IN_ORDER.first { it.source == Source.WebMusicSignedIn }
         return try {
-            Resolved.File(signedInStream(videoId, client, asked, session), Source.WebMusicSignedIn, asked)
+            val stream = signedInStream(videoId, client, asked, session)
+            // Less than 256 kbps means no Premium after all, and then this player's file stops after about 1 MiB.
+            if (stream.itag !in PREMIUM_ITAGS) return null
+            Resolved.File(stream, Source.WebMusicSignedIn, asked)
         } catch (e: Refused) {
             if (e.needsAccount) premium = null
             null
@@ -212,13 +216,16 @@ class StreamResolver(
         }
     }
 
-    /** Whether [session]'s account has Premium (asked once per session, again after a failed ask). */
+    /** Whether [session]'s account has Premium (asked once per account and channel, again after a failed ask). */
     suspend fun isPremium(session: Session): Boolean {
-        val key = session.sessionIndex to session.pageId
-        premium?.let { c -> if (c.session == key && (c.premium != null || clock() - c.at < PREMIUM_RETRY_MS)) return c.premium == true }
+        val key = session.who
+        premium?.let { c -> if (c.who == key && (c.premium != null || clock() - c.at < PREMIUM_RETRY_MS)) return c.premium == true }
         val answer = try {
             api.isPremium(session)
-        } catch (_: IOException) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // The network, or an answer that can't be read.
             null
         }
         premium = PremiumCheck(key, answer, clock())
@@ -306,6 +313,9 @@ class StreamResolver(
         const val REFUSAL_KEPT_MS = 10 * 60 * 1000L
         const val UNPLAYABLE_RETRY_MS = 300L
         const val PREMIUM_RETRY_MS = 5 * 60 * 1000L
+
+        /** Premium's 256 kbps formats: Opus and AAC. */
+        private val PREMIUM_ITAGS = setOf(774, 141)
 
         /**
          * The clients asked as the account, in order. The web players come last: without

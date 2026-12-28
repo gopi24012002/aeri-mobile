@@ -41,6 +41,7 @@ object LinkCaps {
     const val SOUND = "sound"
     const val HIDDEN = "hidden"
     const val SOURCES = "sources"
+    const val PLAYS = "plays"
 
     /** What two sides that list [a] and [b] do together. */
     fun both(a: Set<String>, b: Set<String>): Set<String> {

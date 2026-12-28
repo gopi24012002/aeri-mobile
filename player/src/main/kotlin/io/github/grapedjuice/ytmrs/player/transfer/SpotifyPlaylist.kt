@@ -20,7 +20,6 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.IOException
-import kotlin.math.roundToInt
 
 /**
  * A public Spotify playlist, by its link: no account and no key. The page made for showing a
@@ -43,7 +42,7 @@ class SpotifyPlaylist(private val http: OkHttpClient) {
             page.songs.size >= PAGE_SONGS -> UNKNOWN
             else -> 0
         }
-        return ReadLists(listOf(WantedList(page.name, songs)), unread = unread)
+        return ReadLists(listOf(WantedList(page.name, songs)), skipped = whole?.skipped ?: page.skipped, unread = unread, others = whole?.others ?: page.others)
     }
 
     /** Where a short link from the app's Share button goes. */
@@ -51,11 +50,13 @@ class SpotifyPlaylist(private val http: OkHttpClient) {
         idIn(r.request.url.toString()) ?: idIn(text(r))
     }
 
-    private class All(val songs: List<WantedSong>, val unread: Int)
+    private class All(val songs: List<WantedSong>, val unread: Int, val others: Int, val skipped: Int)
 
     /** Every song, a page at a time; null when not even the first page came. */
     private suspend fun all(id: String, pass: String): All? {
         val songs = ArrayList<WantedSong>()
+        var others = 0
+        var skipped = 0
         var from = 0
         var total = 0
         do {
@@ -84,14 +85,16 @@ class SpotifyPlaylist(private val http: OkHttpClient) {
             } catch (_: ImportError) {
                 null
             }
-            if (got == null) return if (from == 0) null else All(songs, (total - from).coerceAtLeast(0))
+            if (got == null) return if (from == 0) null else All(songs, (total - from).coerceAtLeast(0), others, skipped)
             total = got.total
             songs += got.songs
+            others += got.others
+            skipped += got.skipped
             from += got.rows
             if (got.rows == 0) break
             if (from < total) delay(GAP_MS)
         } while (from < total && from < MAX_SONGS)
-        return All(songs, (total - from).coerceAtLeast(0))
+        return All(songs, (total - from).coerceAtLeast(0), others, skipped)
     }
 
     /** Sends [request], again a moment later when it is turned down. */
@@ -118,10 +121,10 @@ class SpotifyPlaylist(private val http: OkHttpClient) {
         }
     }
 
-    /** What the page shown on other sites has. [pass] is its visitor's, good for an hour. */
-    internal class Page(val name: String, val songs: List<WantedSong>, val pass: String?)
+    /** What the page shown on other sites has. [pass] is its visitor's, good for an hour. [others] and [skipped] as in [ReadLists]. */
+    internal class Page(val name: String, val songs: List<WantedSong>, val pass: String?, val others: Int, val skipped: Int)
 
-    internal class Part(val songs: List<WantedSong>, val rows: Int, val total: Int)
+    internal class Part(val songs: List<WantedSong>, val rows: Int, val total: Int, val others: Int, val skipped: Int)
 
     companion object {
         /** [ReadLists.unread] when there are more songs, but nobody knows how many. */
@@ -155,33 +158,22 @@ class SpotifyPlaylist(private val http: OkHttpClient) {
             val state = TrackJson.read(between(html, "<script id=\"__NEXT_DATA__\"", "</script>")?.substringAfter('>') ?: return null)["props"]["pageProps"]["state"]
             val list = state["data"]["entity"]
             val name = list["name"].str ?: list["title"].str ?: return null
-            val songs = list["trackList"].items.mapNotNull { t ->
+            val (podcasts, tracks) = list["trackList"].items.partition { it["entityType"].str == "episode" }
+            val songs = tracks.mapNotNull { t ->
                 val title = t["title"].str?.trim()?.ifEmpty { null } ?: return@mapNotNull null
-                if (t["entityType"].str == "episode") return@mapNotNull null
                 // The artists in one line, parted by a comma and a space that does not break.
-                WantedSong(title, t["subtitle"].str.orEmpty().split(",\u00A0").map { it.trim() }.filter { it.isNotEmpty() }, duration = seconds(t["duration"]))
+                WantedSong(title, t["subtitle"].str.orEmpty().split(",\u00A0").map { it.trim() }.filter { it.isNotEmpty() }, duration = SpotifyWebPlayer.seconds(t["duration"]))
             }
-            return Page(name, songs, state["settings"]["session"]["accessToken"].str?.ifEmpty { null })
+            return Page(name, songs, state["settings"]["session"]["accessToken"].str?.ifEmpty { null }, others = podcasts.size, skipped = tracks.size - songs.size)
         }
 
-        /** One page of a playlist's songs; null when the answer has none. Podcasts and songs from somebody's own files have nothing to find. */
+        /** One page of a playlist's songs; null when the answer has none. */
         internal fun part(v: JsonElement?): Part? {
             val content = v["data"]["playlistV2"]["content"]
             val total = content["totalCount"].long?.toInt() ?: return null
             val rows = content["items"].items
-            val songs = rows.mapNotNull { row ->
-                val t = row["itemV2"]["data"]
-                if (t["__typename"].str != "Track") return@mapNotNull null
-                WantedSong(
-                    title = t["name"].str?.trim()?.ifEmpty { null } ?: return@mapNotNull null,
-                    artists = t["artists"]["items"].items.mapNotNull { a -> a["profile"]["name"].str?.trim()?.ifEmpty { null } },
-                    album = t["albumOfTrack"]["name"].str?.ifEmpty { null },
-                    duration = seconds(t["trackDuration"]["totalMilliseconds"]),
-                )
-            }
-            return Part(songs, rows.size, total)
+            val read = SpotifyWebPlayer.rows(rows)
+            return Part(read.songs, rows.size, total, read.others, read.skipped)
         }
-
-        private fun seconds(ms: JsonElement?): Int? = ms.long?.takeIf { it > 0 }?.let { (it / 1000.0).roundToInt() }
     }
 }

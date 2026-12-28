@@ -321,8 +321,9 @@ internal suspend fun YtmServices.songInstead(item: MediaItem): MediaItem? {
 /**
  * The stream of [song], which is to start [startsAt] ms in: from an audio provider when there is
  * one that has it, else from YouTube. Looks into the cache, so not on the main thread.
+ * [orLesser]: whether a lesser kept copy will do when YouTube can't be asked.
  */
-private suspend fun YtmServices.findStream(song: MediaItem, startsAt: suspend () -> Long): Resolved {
+private suspend fun YtmServices.findStream(song: MediaItem, orLesser: Boolean = true, startsAt: suspend () -> Long): Resolved {
     val track = song.toTrack()
     // One played before may still be here, whole: then YouTube is not asked for anything.
     songCache.ready()
@@ -330,7 +331,8 @@ private suspend fun YtmServices.findStream(song: MediaItem, startsAt: suspend ()
     fun kept() = songCache.whole(song.mediaId, resolver.wantNow(), connected)
     // Offline nobody else has to be asked first.
     if (!connected) kept()?.let { return it }
-    val youtube = suspend { kept() ?: resolver.resolve(song.mediaId, uploaded = track.uploaded) }
+    fun lesser() = if (orLesser) songCache.whole(song.mediaId, resolver.wantNow(), online = false) else null
+    val youtube: suspend () -> Resolved = { keptOrAsked(::kept, ::lesser) { resolver.resolve(song.mediaId, uploaded = track.uploaded) } }
     // In a jam everyone plays the same audio.
     if (audio.none || jam.active) return youtube()
     val quality = playbackPrefs.streamQuality(isMetered())
@@ -347,7 +349,8 @@ internal suspend fun YtmServices.findAhead(item: MediaItem, by: Any) {
         accountLoaded.await()
         val song = songInstead(item) ?: item
         // It will go on partway, and some audio providers leave a song to YouTube then.
-        val found = findStream(song) { 1 }
+        // No lesser copy: it would be held on to long after the network is good again.
+        val found = findStream(song, orLesser = false) { 1 }
         ahead.offer(song.mediaId, by, found, if (found is Resolved.External) StreamHandoff.KEEP_MS else AHEAD_MS)
     } catch (e: CancellationException) {
         throw e

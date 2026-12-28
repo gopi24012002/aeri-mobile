@@ -2,6 +2,7 @@ package io.github.grapedjuice.ytmrs.player
 
 import android.app.ActivityManager
 import android.app.PendingIntent
+import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -21,6 +22,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
+import androidx.media3.common.util.ExperimentalApi
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSourceBitmapLoader
 import androidx.media3.datasource.DefaultDataSource
@@ -82,6 +84,7 @@ class PlaybackService : MediaLibraryService() {
 
     /** Fade when pausing: turns the music down and up around a pause, and holds the song's normalized volume. */
     private lateinit var fader: PauseFader
+    private lateinit var controls: Controls
 
     /**
      * The song whose radio could not be fetched (offline when it started): asked for again when
@@ -230,7 +233,8 @@ class PlaybackService : MediaLibraryService() {
         car = CarBrowser(this, services, scope, main, restored, outside)
         val callback = Callback(car)
         val spoken = car.command { found, index -> callback.newQueue(found, index, 0) }
-        buttons = SessionButtons(sessionButtons(this, services, Controls(player)) + spoken, main) { isSystemApp(this, it) }
+        controls = Controls(player)
+        buttons = SessionButtons(sessionButtons(this, services, controls) + spoken, main) { isSystemApp(this, it) }
         val builder = MediaLibrarySession.Builder(this, sessionPlayer(player), callback)
             .setBitmapLoader(CacheBitmapLoader(artwork))
         // Tapping the notification opens the app's launcher activity.
@@ -258,7 +262,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     /** A player as the app uses them: the one it starts with, or one that takes over from it. Each has a sound chain of its own. */
-    @OptIn(UnstableApi::class)
+    @OptIn(UnstableApi::class, ExperimentalApi::class)
     private fun newPlayer(handleAudioFocus: Boolean): ExoPlayer {
         val attributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -268,6 +272,9 @@ class PlaybackService : MediaLibraryService() {
             .setAudioAttributes(attributes, handleAudioFocus)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
+            // With it on, the position the player tells can be up to 0.2 s old, so lyrics lag and jump.
+            // This can go with Media3 1.12, which fixes it.
+            .experimentalSetDynamicSchedulingEnabled(false)
             .setMediaSourceFactory(ResolvingMediaSource.Factory(services, scope, ::startsAt))
             .build()
     }
@@ -320,6 +327,16 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? = session
+
+    /**
+     * The app was swiped away in recent apps. With Stop music when the app is closed on, that does
+     * what the notification's Close does (which is not there in a jam). Otherwise, and until the
+     * settings are read, music that plays goes on.
+     */
+    @OptIn(UnstableApi::class)
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (services.playbackPrefs.stopWhenClosed.value && !services.jam.active) controls.close() else super.onTaskRemoved(rootIntent)
+    }
 
     @OptIn(UnstableApi::class)
     override fun onDestroy() {

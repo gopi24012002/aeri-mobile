@@ -67,6 +67,19 @@ class Offline internal constructor(private val context: Context, private val ser
 
     val index = DownloadIndex { File(dir, "downloads.json") }
 
+    /** The albums, playlists and shows that were downloaded. */
+    val lists = DownloadedLists { File(dir, "lists.json") }
+
+    /** The account's liked songs, as last read. */
+    val likedIds = LikedIds { File(dir, "liked.json") }
+
+    /** Lists as loaded from the account: their records follow ([DownloadedListsJson.seen]). */
+    fun seenLists(seen: List<DownloadedList>) {
+        if (seen.isNotEmpty()) index.whenLoaded { lists.seen(seen, it) }
+    }
+
+    private fun pruneLists() = index.whenLoaded { lists.prune { index.entries.value.mapTo(HashSet()) { it.id } } }
+
     private val main = Handler(Looper.getMainLooper())
     private val _states = MutableStateFlow<Map<String, DownloadState>>(emptyMap())
 
@@ -151,6 +164,7 @@ class Offline internal constructor(private val context: Context, private val ser
                 if (_states.value[id]?.status == DownloadStatus.Queued) return
                 _states.value = _states.value - id
                 index.remove(id)
+                pruneLists()
                 showWaiting()
             }
         })
@@ -237,6 +251,7 @@ class Offline internal constructor(private val context: Context, private val ser
             index.remove(id)
             DownloadService.sendRemoveDownload(context, DownloadsService::class.java, id, false)
         }
+        pruneLists()
         showWaiting()
     }
 
@@ -254,6 +269,7 @@ class Offline internal constructor(private val context: Context, private val ser
         _states.value = emptyMap()
         showWaiting()
         index.clear()
+        lists.clear()
         DownloadService.sendRemoveAllDownloads(context, DownloadsService::class.java, false)
     }
 
